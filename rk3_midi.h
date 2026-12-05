@@ -86,20 +86,25 @@ struct rk3_midi *rk3_midi_open(const char *name);
  * was absent or applied cleanly, 1 if any line/value was rejected, -1 on a
  * fatal argument error.
  *
- * Format (whitespace- or '='-separated, '#' starts a comment):
- *   channel = 1                                  # 1..16
+ * Format (whitespace- or '='-separated, '#' starts a comment). The annotated
+ * reference is docs/midi.conf.example.
+ *   channel = 1                                  # 1..16, the default for every control
+ *   output = usb | jack | both                   # CoreMIDI source, MIDI OUT jack
  *
- *   # buttons, by printed label P1..P9. Mode keyword optional (default momentary):
- *   button 1 = cc 20                             # momentary: press 127 / rel 0
- *   button 2 = toggle cc 21                      # latch: press flips 127<->0
- *   button 3 = hold cc 22 long 23 time 350       # +CC23 when held >350ms
- *   button 4 = tap  cc 24 long 25 time 350       # tap=CC24, hold=CC25 (exclusive)
- *   button 5 = off                               # disable a button
+ *   button N = [mode] <type> [options]           # N = printed label 1..9
+ *     mode     momentary (gate) | toggle | trigger | inc | hold | tap
+ *     type     cc N | note N | polyat N | chanat | program | pitchbend |
+ *              songpos | start | stop | continue | mcu N | off
+ *     options  ch C, value V, rest V, min V, max V, step S, wrap, up,
+ *              led in|out, long N, time MS
  *
- *   # pedals: continuous cc + raw calibration; optional derived on/off switch.
- *   pedal treadle = cc 11 calibMin 40 calibMax 270
- *   pedal treadle = cc 11 calibMin 40 calibMax 270 switch 9 son 5 soff 3
- *   pedal exp1    = off
+ *   display = con | program | value              # what the four digits show
+ *   jack exp1|exp2 = <as a button>               # a footswitch in a rear jack
+ *
+ *   pedal treadle|exp1|exp2 = <type> [options]
+ *     type     cc N | polyat N | chanat | program | pitchbend | off
+ *     options  ch C, min V, max V, dead PCT, calibMin N, calibMax N,
+ *              switch N, son V, soff V
  */
 int rk3_midi_load_config(struct rk3_midi *m, const char *path);
 
@@ -153,6 +158,25 @@ int rk3_midi_enable_jacks(struct rk3_midi *m, const char *in_name, const char *o
  */
 struct rk3_midi_parser { uint8_t status, data[2]; int n, need; };
 int rk3_midi_parse(struct rk3_midi_parser *p, uint8_t b, uint8_t out[3]);
+
+/*
+ * MIDI the host sent to the "RigKontrol 3" destination: beat clock for the
+ * display's dot, and channel messages that set the state of the controls that
+ * send the same message (toggle latches, `led in` LEDs).
+ */
+void rk3_midi_feedback(struct rk3_midi *m, const uint8_t *bytes, int n);
+
+/*
+ * The current display and LED frame, as sent to the engine's LED port: four
+ * display digits, then the switch LEDs (byte 4 bit n = the switch at firmware
+ * bit n, byte 5 bit 0 = the ninth).
+ */
+#define RK3_FRAME_LEN 6
+void rk3_midi_led_frame(struct rk3_midi *m, uint8_t out[RK3_FRAME_LEN]);
+
+/* Tests: when set, every message the mapping sends goes here and nowhere else.
+ * rk3_midi_open(NULL) gives a mapping with no CoreMIDI behind it. */
+extern void (*rk3_midi_test_sink)(const uint8_t *msg, int n);
 
 /* Tear down the virtual source/destination and client. Safe on NULL. */
 void rk3_midi_close(struct rk3_midi *m);

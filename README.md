@@ -28,7 +28,11 @@ What you get:
   CoreMIDI source named **"RigKontrol 3"** (buttons → CC20–28; built-in treadle →
   CC11; the two rear expression-pedal jacks → CC12 / CC13). Always on; works with
   or without audio streaming. The display shows `Con`. The mapping is
-  **configurable** without a UI — see *MIDI mapping config* below.
+  **configurable**: message type, channel, values and mode per control. See
+  *MIDI mapping config* below.
+- **Switch LEDs and feedback.** Each switch's LED shows its state. Send a
+  control's own message back to the **"RigKontrol 3"** destination and the pedal
+  follows it, so the LEDs stay right when an effect is switched on screen.
 - **Tempo flash** — the helper also exposes a CoreMIDI *destination* named
   **"RigKontrol 3"**. Send it MIDI Beat Clock from your DAW and the display's
   decimal point blinks on the beat (`Con` → `Con.`), aligned to the transport's

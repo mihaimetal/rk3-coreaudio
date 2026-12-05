@@ -15,23 +15,60 @@
 # setting keeps its default). '#' starts a comment; tokens are separated by
 # whitespace and/or '='. Set RK3_MIDI_CONFIG to point at a different file.
 
-# MIDI output channel for every control, 1..16.
+# MIDI channel for every control that does not set its own, 1..16.
 channel = 1
+
+# Where the messages go: usb (the "RigKontrol 3" CoreMIDI source, the default),
+# jack (the MIDI OUT connector on the back), or both.
+# output = both
+
+# What the four-digit display shows: con (the default), program (the last
+# Program Change sent or received, so the pedal shows the current preset), or
+# value (the value a control just sent, for a second).
+# display = program
 
 # ---- Foot buttons (P1..P9 by the PRINTED label; the scrambled firmware bit
 #      order is handled for you) --------------------------------------------
 #
-# An optional mode keyword sets the behaviour (default = momentary):
-#   momentary   press -> 127, release -> 0                    (the default)
-#   toggle      each press flips a latch 127 <-> 0; release ignored
-#   hold        momentary on `cc`, PLUS `long` fires when held past `time` ms
-#   tap         tap vs hold, mutually exclusive: a quick press pulses `cc`,
-#               holding past `time` ms pulses `long` instead (release-triggered,
-#               so a tap feels instant — only a hold waits out the threshold)
-#   off         disable the button entirely
+#   button N = [mode] <type> [options]
 #
-# Params: `cc N` primary CC, `long N` secondary CC (hold/tap), `time MS` the
-# long-press threshold (default 350 ms). A "pulse" is 127 immediately then 0.
+# Type, the message the button sends:
+#   cc N         Control Change N                              (the default)
+#   note N       Note On N; "off" is velocity 0
+#   polyat N     Poly Pressure on note N
+#   chanat       Channel Pressure
+#   program      Program Change; the value is the program number
+#   pitchbend    Pitchbend, values 0..16383
+#   songpos      Song Position, values 0..16383
+#   start | stop | continue     transport; sent once per press
+#   mcu N        Mackie Control button N: a note on channel 1
+#   off          disable the button
+#
+# Mode (default = momentary):
+#   momentary   press -> value, release -> rest. `gate` means the same.
+#   toggle      each press flips between value and rest; release ignored
+#   trigger     each press sends value; nothing on release
+#   inc         each press adds `step` to the last value sent, within min..max.
+#               With `wrap` it starts over at the other end, else it stops there.
+#   hold        momentary on the main number, PLUS `long` fires when held past
+#               `time` ms
+#   tap         tap vs hold, mutually exclusive: a quick press pulses the main
+#               number, holding past `time` ms pulses `long` instead
+#               (release-triggered, so a tap feels instant)
+#
+# Options:
+#   ch C               channel for this button, 1..16
+#   value V, rest V    the two values a button sends (default 127 and 0)
+#   min V max V step S wrap     the range of inc (default 0, 127, 1, no wrap)
+#   up                 toggle, trigger and inc act on release, not on press
+#   led out | led in   what the button's LED shows. out (default): the switch's
+#                      own state: lit while held, or while a toggle is on.
+#                      in: what the host last sent back for this control.
+#   long N, time MS    hold/tap: the second number and the threshold (350 ms)
+#
+# Send a button's own message back to the "RigKontrol 3" MIDI output and the
+# pedal follows: a toggle takes the new state, an `led in` LED shows it. That
+# keeps the LEDs right when you switch an effect with the mouse.
 button 1 = cc 20
 button 2 = cc 21
 button 3 = cc 22
@@ -45,13 +82,25 @@ button 9 = cc 28
 # button 1 = toggle cc 20                 # press to turn on, press again off
 # button 2 = hold cc 21 long 30 time 400  # CC21 momentary; +CC30 if held >400ms
 # button 3 = tap  cc 22 long 31 time 350  # tap=CC22, hold=CC31 (one or the other)
+# button 4 = trigger program value 12 ch 2    # select program 12 on channel 2
+# button 5 = inc program min 0 max 9 step -1 wrap   # previous preset of ten
+# button 6 = inc program min 0 max 9 wrap           # next preset
+# button 7 = toggle note 36 value 100     # a note that stays on until pressed again
+# button 8 = trigger start
 
 # ---- Expression pedals -----------------------------------------------------
 #
 #   treadle      the built-in foot treadle
 #   exp1 / exp2  the two rear external pedal jacks
 #
-#   cc N                 continuous CC, 0..127  (or `off` for no continuous CC)
+#   cc N                 continuous CC, 0..127. Other types: polyat N, chanat,
+#                        program, pitchbend (14 bit), or `off` for none.
+#   ch C                 channel for this pedal, 1..16
+#   min V, max V         the values at the heel and at the toe (default 0 and
+#                        full scale). min above max inverts the pedal.
+#   dead PCT             percent of the travel at each end that already counts
+#                        as the end, so both end values are always reached
+#                        (default 2)
 #   calibMin/calibMax    raw ADC readings (rest..full) that map to CC 0..127.
 #                        Set these with `rk3-calibrate 1|2|3` (1=treadle,
 #                        2=EXP1, 3=EXP2) — it sweeps + writes them for you.
@@ -62,5 +111,10 @@ button 9 = cc 28
 pedal treadle = cc 11 calibMin 40 calibMax 270
 pedal exp1    = cc 12 calibMin 0  calibMax 1023
 pedal exp2    = cc 13 calibMin 0  calibMax 1023
+# A footswitch in a rear jack: `jack exp1 = ...` takes the same words as a
+# button and replaces that jack's pedal line. calibMin/calibMax are the two
+# readings of the switch. Start with it released: the first reading counts as
+# the released position, so normally open and normally closed switches both work.
+# jack exp1 = toggle cc 64
 # Example — treadle sweeps CC11 AND turns CC9 on once you push off the heel:
 # pedal treadle = cc 11 calibMin 40 calibMax 270 switch 9 son 5 soff 3
