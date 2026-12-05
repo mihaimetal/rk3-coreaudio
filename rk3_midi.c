@@ -132,6 +132,11 @@ struct rk3_midi {
 	MIDIEndpointRef dest;                  /* virtual destination the DAW clocks  */
 	int      led_fd;                       /* connected UDP -> engine LED port; -1 */
 	unsigned clk;                          /* 0xF8 pulses since last downbeat reset */
+
+	/* the DIN jacks (rk3_midi_enable_jacks) */
+	MIDIEndpointRef jack_in, jack_out;     /* source fed by MIDI IN, destination for MIDI OUT */
+	int      jack_fd;                      /* connected UDP -> engine MIDI out port; -1 */
+	struct rk3_midi_parser jack_parser;
 };
 
 /* ---- CoreMIDI send --------------------------------------------------- */
@@ -353,6 +358,102 @@ static void handle_analog(struct rk3_midi *m, const uint8_t *p, int len,
 	m->have_analog = 1;
 }
 
+/* ---- the DIN jacks ---------------------------------------------------- */
+
+int rk3_midi_parse(struct rk3_midi_parser *p, uint8_t b, uint8_t out[3])
+{
+	if (b >= 0xF8) {                         /* real time: anywhere, changes nothing */
+		out[0] = b;
+		return 1;
+	}
+	if (b & 0x80) {
+		p->status = b;
+		p->n = 0;
+		p->need = b >= 0xF0 ? (b == 0xF1 || b == 0xF3 ? 1 : b == 0xF2 ? 2 : 0)
+				    : ((b & 0xE0) == 0xC0 ? 1 : 2);
+		if (p->need)
+			return 0;
+		out[0] = b;                      /* SysEx start or end, tune request */
+		if (b != 0xF0)
+			p->status = 0;
+		return 1;
+	}
+	if (p->status == 0xF0) {                 /* SysEx body */
+		out[0] = b;
+		return 1;
+	}
+	if (!p->status)
+		return 0;                        /* data with no status to belong to */
+	p->data[p->n++] = b;
+	if (p->n < p->need)
+		return 0;
+	out[0] = p->status;
+	out[1] = p->data[0];
+	out[2] = p->data[1];
+	p->n = 0;
+	if (p->status >= 0xF0)
+		p->status = 0;                   /* system common has no running status */
+	return 1 + p->need;
+}
+
+static void handle_jack_in(struct rk3_midi *m, const uint8_t *p, int len)
+{
+	if (!m->jack_in)
+		return;
+	for (int i = 0; i < len; i++) {
+		uint8_t msg[3];
+		int n = rk3_midi_parse(&m->jack_parser, p[i], msg);
+		if (!n)
+			continue;
+		Byte storage[64];
+		MIDIPacketList *list = (MIDIPacketList *)storage;
+		MIDIPacket *pkt = MIDIPacketListInit(list);
+		if (MIDIPacketListAdd(list, sizeof(storage), pkt, 0, n, msg))
+			MIDIReceived(m->jack_in, list);
+	}
+}
+
+/* CoreMIDI thread. The engine takes up to 61 bytes per datagram. */
+static void jack_out_read(const MIDIPacketList *pl, void *refCon, void *srcRef)
+{
+	(void)srcRef;
+	struct rk3_midi *m = refCon;
+	const MIDIPacket *p = &pl->packet[0];
+	for (unsigned i = 0; i < pl->numPackets; i++) {
+		for (int off = 0; off < p->length; off += 61)
+			(void)send(m->jack_fd, p->data + off,
+				   p->length - off > 61 ? 61 : p->length - off, 0);
+		p = MIDIPacketNext(p);
+	}
+}
+
+int rk3_midi_enable_jacks(struct rk3_midi *m, const char *in_name, const char *out_name)
+{
+	if (!m)
+		return -1;
+	m->jack_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in a;
+	memset(&a, 0, sizeof(a));
+	a.sin_family = AF_INET;
+	a.sin_port = htons(RK3_MIDI_OUT_UDP_PORT);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (m->jack_fd < 0 || connect(m->jack_fd, (struct sockaddr *)&a, sizeof(a)) != 0)
+		return -1;
+
+	CFStringRef in = CFStringCreateWithCString(NULL, in_name, kCFStringEncodingUTF8);
+	CFStringRef out = CFStringCreateWithCString(NULL, out_name, kCFStringEncodingUTF8);
+	OSStatus st = MIDISourceCreate(m->client, in, &m->jack_in);
+	if (st == noErr)
+		st = MIDIDestinationCreate(m->client, out, jack_out_read, m, &m->jack_out);
+	CFRelease(in);
+	CFRelease(out);
+	if (st != noErr) {
+		fprintf(stderr, "rk3_midi_enable_jacks: CoreMIDI refused (%d)\n", (int)st);
+		return -1;
+	}
+	return 0;
+}
+
 /* ---- public --------------------------------------------------------- */
 
 void rk3_midi_dispatch(struct rk3_midi *m, const uint8_t *buf, int len,
@@ -367,6 +468,10 @@ void rk3_midi_dispatch(struct rk3_midi *m, const uint8_t *buf, int len,
 		break;
 	case EP1_CMD_READ_ANALOG:
 		handle_analog(m, buf + 1, len - 1, verbose);
+		break;
+	case EP1_CMD_MIDI_READ:                  /* port, length, bytes from the MIDI IN jack */
+		if (len >= 3 && buf[2] <= len - 3)
+			handle_jack_in(m, buf + 3, buf[2]);
 		break;
 	default:
 		break;   /* device-info / midi / audio replies: not ours */
@@ -797,6 +902,7 @@ struct rk3_midi *rk3_midi_open(const char *name)
 	if (!m)
 		return NULL;
 	m->led_fd = -1;                  /* calloc leaves 0 (= stdin); mark unset */
+	m->jack_fd = -1;
 	m->calib_axis = -1;              /* not calibrating */
 	cfg_defaults(&m->cfg);           /* override later via rk3_midi_load_config */
 
@@ -833,6 +939,12 @@ void rk3_midi_close(struct rk3_midi *m)
 		return;
 	if (m->led_fd >= 0)
 		close(m->led_fd);
+	if (m->jack_fd >= 0)
+		close(m->jack_fd);
+	if (m->jack_in)
+		MIDIEndpointDispose(m->jack_in);
+	if (m->jack_out)
+		MIDIEndpointDispose(m->jack_out);
 	if (m->dest)
 		MIDIEndpointDispose(m->dest);
 	if (m->source)

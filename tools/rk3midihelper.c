@@ -88,6 +88,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "warning: clock-sync destination unavailable; "
 				"tempo flash disabled\n");
 
+	if (rk3_midi_enable_jacks(m, "RigKontrol 3 MIDI In", "RigKontrol 3 MIDI Out") != 0)
+		fprintf(stderr, "warning: the MIDI IN and OUT jacks are unavailable\n");
+
 	int fd = bind_udp_loopback(RK3_MIDI_UDP_PORT);
 	if (fd < 0) {
 		perror("bind (midi port)");

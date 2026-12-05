@@ -21,6 +21,9 @@ What you get:
   the input side and 1.5 ms on the output side. With a 64-frame buffer at 48 kHz
   that is about 9.3 ms from input to output, plus the device's converters. This
   is the budget in `plugin/rk3_device.c`, not a loopback measurement.
+- **MIDI jacks.** The DIN connectors are published as the CoreMIDI source
+  **"RigKontrol 3 MIDI In"** and the destination **"RigKontrol 3 MIDI Out"**.
+  Not yet tested with a MIDI device attached.
 - **MIDI foot controls** — the 9 foot buttons and the pedals are published as a
   CoreMIDI source named **"RigKontrol 3"** (buttons → CC20–28; built-in treadle →
   CC11; the two rear expression-pedal jacks → CC12 / CC13). Always on; works with
