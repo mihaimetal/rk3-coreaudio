@@ -235,6 +235,38 @@ static int engine_open_locked(void)
 }
 
 /*
+ * The engine stopped its isoc chains after repeated USB failures (stream_fault)
+ * while CoreAudio is still running IO. Restart the stream in place. Called from
+ * the supervisor's 2 s tick with gStateMutex held, so restarts are at least 2 s
+ * apart; after kMaxFaultRestarts failures in a row, stay silent until the next
+ * StartIO instead of hammering a broken device.
+ *
+ * audio_start resets the rings, so the IO thread is kept out of them meanwhile:
+ * gIOPaused makes DoIOOperation return silence and drop output, and the short
+ * sleep lets an IO operation that already passed the check finish.
+ */
+enum { kMaxFaultRestarts = 5 };
+static int gFaultRestarts = 0;
+static atomic_int gIOPaused = 0;
+
+static void restart_faulted_stream_locked(void)
+{
+	if (gFaultRestarts >= kMaxFaultRestarts)
+		return;
+	gFaultRestarts++;
+	atomic_store_explicit(&gIOPaused, 1, memory_order_release);
+	usleep(5000);
+	rk3_engine_audio_stop(&gEngine);
+	int rc = rk3_engine_audio_start(&gEngine);
+	gServoTrim = 0.0;
+	gFillAvg = -1.0;
+	gTicksPerFrame = gNominalTicksPerFrame;
+	atomic_store_explicit(&gIOPaused, 0, memory_order_release);
+	DLOG("supervisor: stream fault, restart %d of %d %{public}s", gFaultRestarts,
+	     kMaxFaultRestarts, rc == 0 ? "ok" : "FAILED");
+}
+
+/*
  * Acquire the RK3 as soon as the plugin loads and keep it: retry while it is
  * absent/claimed, and recycle the engine if it is unplugged (usb_dead) while
  * audio is idle. Removal during active audio is left to coreaudiod's StopIO
@@ -252,6 +284,11 @@ static void *engine_supervisor(void *arg)
 			DLOG("supervisor: device gone — closing engine; reopen on attach");
 			rk3_engine_close(&gEngine);
 			gEngineOpen = 0;
+		} else if (gIOCount > 0 && rk3_engine_stream_fault(&gEngine) &&
+			   !rk3_engine_usb_dead(&gEngine)) {
+			restart_faulted_stream_locked();
+		} else if (gIOCount > 0) {
+			gFaultRestarts = 0;            /* a clean 2 s tick resets the backoff */
 		}
 		pthread_mutex_unlock(&gStateMutex);
 		usleep(2 * 1000 * 1000);               /* 2 s poll */
@@ -918,6 +955,7 @@ static OSStatus Drv_StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt3
 			gServoTrim = 0.0;
 			gFillAvg = -1.0;
 			gNumberTimeStamps = 0;
+			gFaultRestarts = 0;
 			gIOCount = 1;
 			DLOG("StartIO: audio running");
 		}
@@ -1010,7 +1048,9 @@ static OSStatus Drv_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID
 			gTicksPerFrame = gNominalTicksPerFrame / (1.0 + gServoTrim);
 
 			static unsigned servo_ctr;
-			if (++servo_ctr >= 6) {   /* ~once/sec */
+			/* IO-thread context: log only when the trim is pinned at its limit. */
+			if (++servo_ctr >= 6 &&
+			    (trim >= kFillServoTrimMax || trim <= -kFillServoTrimMax)) {
 				servo_ctr = 0;
 				DLOG("servo: fill=%d avg=%.0f setpoint=%d trim=%+.4f%%",
 				     fill, gFillAvg, setpoint,
@@ -1045,6 +1085,12 @@ static OSStatus Drv_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o,
 		const AudioServerPlugInIOCycleInfo *i, void *mainBuf, void *secBuf)
 {
 	(void)d;(void)o;(void)s;(void)c;(void)i;(void)secBuf;
+	if (atomic_load_explicit(&gIOPaused, memory_order_acquire)) {
+		/* stream restart in progress: silence in, drop out */
+		if (op == kAudioServerPlugInIOOperationReadInput)
+			memset(mainBuf, 0, (size_t)nf * 2 * sizeof(float));
+		return 0;
+	}
 	if (op == kAudioServerPlugInIOOperationReadInput) {
 		rk3_engine_read_input(&gEngine, (float *)mainBuf, (int)nf);
 	} else if (op == kAudioServerPlugInIOOperationWriteMix) {
