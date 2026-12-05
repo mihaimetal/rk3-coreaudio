@@ -256,7 +256,7 @@ static void *engine_supervisor(void *arg)
 		if (!gEngineOpen && engine_open_locked() && gIOCount > 0) {
 			/* It came back while an application is still running IO: resume. The
 			 * engine keeps its clock, so sample time continues. */
-			DLOG("supervisor: device back during IO; audio %s",
+			DLOG("supervisor: device back during IO; audio %{public}s",
 			     rk3h_audio_start() ? "resumed" : "did not start");
 		}
 		pthread_mutex_unlock(&gStateMutex);

@@ -16,7 +16,7 @@
 #include <unistd.h>
 #include "rk3_host.h"
 #include "codec_mode2.h"
-#include "rk3_midi.h"          /* the loopback UDP port numbers */
+#include "rk3_midi.h"
 
 #define VID 0x17cc
 #define PID 0x1940
@@ -40,7 +40,6 @@
  * the 125 us resolution of the completion timestamps. */
 #define WIRE_GUARD_US 250
 
-/* EP1 commands (caiaq_protocol.h) */
 #define CMD_GET_DEVICE_INFO 0x01
 #define CMD_WRITE_IO        0x05
 #define CMD_MIDI_WRITE      0x07
@@ -94,7 +93,7 @@ static _Atomic uint64_t max_delivery, max_ts_gap;
 static uint64_t last_ts;
 static uint32_t stat_ticks, errors_seen, late_seen, early_seen, realigned_seen;
 
-static void restart_later(void);
+static void restart_later(const char *why);
 
 /* ---- clock ------------------------------------------------------------ */
 
@@ -226,7 +225,7 @@ static void on_out(int slot, IOReturn st, uint64_t ts, uint32_t gen)
 	out_busy[slot] = false;
 	out_inflight--;
 	os_unfair_lock_unlock(&out_lock);
-	if (st == kIOReturnAborted) { restart_later(); return; }
+	if (st == kIOReturnAborted) { restart_later("USB aborted a request"); return; }
 	if (st != kIOReturnSuccess) usb_errors++;
 }
 
@@ -266,8 +265,7 @@ static void send_out(const uint16_t *lens, bool silent)
 			     completionHandler:^(IOReturn st, IOUSBHostIsochronousTransaction *l) {
 				     on_out(slot, st, l[last].timeStamp, gen); }]) {
 		usb_errors++;
-		LOG("playback enqueue failed: %{public}s", err.description.UTF8String);
-		restart_later();                          /* the restart clears the request table */
+		restart_later("USB refused a playback request");
 	}
 }
 
@@ -301,7 +299,6 @@ static void note_depth(void)
 		    depth_ms, out_inflight, (long long)(out_bytes / BPF) - (long long)(in_bytes / BPF));
 }
 
-/* Answer one completed capture request (packet sizes in lens). */
 static void pace_playback(const uint16_t *lens)
 {
 	if (!primed) {
@@ -365,7 +362,7 @@ static void anchor_stream(double host, int lead)
 static void on_in(req_t *r, IOReturn st, uint32_t gen)
 {
 	if (!streaming || gen != stream_gen) return;   /* our own aborts end here */
-	if (st == kIOReturnAborted) { restart_later(); return; }
+	if (st == kIOReturnAborted) { restart_later("USB aborted a request"); return; }
 	uint64_t ts = r->tx[np - 1].timeStamp;
 	uint16_t lens[MAX_NP];
 	bool data = false, bad_check = false, underrun = false;
@@ -389,7 +386,11 @@ static void on_in(req_t *r, IOReturn st, uint32_t gen)
 		if (bad_check || underrun) settle = SETTLE_MS * 8 / np;
 		/* 16 misaligned requests in a row, or a second without a clean window */
 		check_run = bad_check ? check_run + 1 : data ? 0 : check_run;
-		if (check_run >= 16 || ++settle_total > 8000 / np) { check_run = 0; restart_later(); return; }
+		if (check_run >= 16 || ++settle_total > 8000 / np) {
+			check_run = 0;
+			restart_later("the stream came up misaligned");
+			return;
+		}
 		if (data) {
 			primed = true;
 			while (out_inflight < nt_out) send_out(lens, true);   /* silence costs nothing: keep the depth exact */
@@ -433,15 +434,14 @@ static void on_in(req_t *r, IOReturn st, uint32_t gen)
 	/* Check bytes that stay wrong mean the byte stream lost its alignment. Linux
 	 * reports an xrun and ALSA restarts the stream; do the same. */
 	check_run = bad_check ? check_run + 1 : 0;
-	if (check_run >= 50) { check_run = 0; LOG("capture check bytes keep failing"); restart_later(); return; }
+	if (check_run >= 50) { check_run = 0; restart_later("capture check bytes keep failing"); return; }
 
 	/* Bit 7 of a capture check byte: the device found playback check bytes out
 	 * of place, so the playback stream lost its alignment. The vendor driver
 	 * restarts the stream on it. */
 	if (underrun) {
 		underruns++;
-		LOG("the device reported misaligned playback");
-		restart_later();
+		restart_later("the device reported misaligned playback");
 		return;
 	}
 
@@ -460,8 +460,7 @@ static void submit_in(req_t *r)
 			    completionHandler:^(IOReturn st, IOUSBHostIsochronousTransaction *l) {
 				    (void)l; on_in(r, st, gen); }]) {
 		usb_errors++;
-		LOG("capture enqueue failed: %{public}s", err.description.UTF8String);
-		restart_later();
+		restart_later("USB refused a capture request");
 	}
 }
 
@@ -529,7 +528,6 @@ static _Atomic int params_answer;
 
 static void ctl_recover(void);
 
-/* One command or display frame to EP 0x01. `done` may be nil. */
 static void ctl_write(const uint8_t *bytes, size_t len, void (^done)(IOReturn))
 {
 	NSMutableData *d = [iface ioDataWithCapacity:len error:nil];   /* fixed length: exactly the message */
@@ -546,7 +544,7 @@ static void ctl_read(NSMutableData *buf)
 	uint32_t gen = ctl_gen;
 	if (![cmd_in enqueueIORequestWithData:buf completionTimeout:0 error:nil
 			    completionHandler:^(IOReturn st, NSUInteger n) {
-		if (gen != ctl_gen || !ctl_up) return;      /* closed or reopened meanwhile */
+		if (gen != ctl_gen || !ctl_up) return;
 		if (st == kIOReturnSuccess && n > 0) {
 			const uint8_t *b = buf.bytes;
 			ctl_failures = 0;
@@ -554,7 +552,6 @@ static void ctl_read(NSMutableData *buf)
 				params_answer = n >= 2 ? b[1] : 0;
 				dispatch_semaphore_signal(params_sem);
 			}
-			/* Foot switch and pedal reports go to the MIDI helper as they are. */
 			if (midi_fd >= 0) send(midi_fd, b, n, 0);
 		}
 		if (st == kIOReturnSuccess || st == kIOReturnTimeout || st == kIOReturnUnderrun)
@@ -621,13 +618,23 @@ static int udp_socket(int port, bool listen_side)
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0) return -1;
 	struct sockaddr_in a = { .sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(port),
-				 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };   /* 127.0.0.1 only */
+				 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
 	int yes = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
 	int rc = listen_side ? bind(fd, (struct sockaddr *)&a, sizeof a)
 			     : connect(fd, (struct sockaddr *)&a, sizeof a);
 	if (rc != 0) { close(fd); return -1; }
 	return fd;
+}
+
+static uint8_t led_frame[64];
+static bool led_pending;
+static void led_send(void)
+{
+	if (led_busy || !led_pending || !ctl_up) return;
+	led_busy = true;
+	led_pending = false;
+	ctl_write(led_frame, sizeof led_frame, ^(IOReturn st) { (void)st; led_busy = false; led_send(); });
 }
 
 /* Call `on` on q for every datagram that arrives on a loopback port. */
@@ -654,28 +661,29 @@ static void control_start(void)
 	if (midi_fd < 0) LOG("cannot reach the MIDI helper port; foot controls are off this session");
 	for (int i = 0; i < CTL_READS; i++) ctl_read([iface ioDataWithCapacity:64 error:nil]);
 
-	/* Auto-report switches and pedals (Linux snd_usb_caiaq_set_auto_msg: digital 1, analog 10, erp 0). */
-	ctl_write((uint8_t[]){ CMD_AUTO_MSG, 1, 10, 0 }, 4, ^(IOReturn st) {
+	/* Auto-report switches and pedals: digital, analog, erp. The values are the
+	 * vendor software's for this device (1, 2, 5), which reports the pedals more
+	 * often than the Linux driver's 1, 10, 0. */
+	ctl_write((uint8_t[]){ CMD_AUTO_MSG, 1, 2, 5 }, 4, ^(IOReturn st) {
 		if (st != kIOReturnSuccess) LOG("AUTO_MSG failed 0x%08x; foot controls will not report", st);
 	});
 	show_boot_sequence();
 
 	/* Display and LED frames from the MIDI helper and tools/rk3led. A datagram is a
-	 * control_state buffer; it goes out as one WRITE_IO. Dropped while one is in flight. */
+	 * control_state buffer; it goes out as one WRITE_IO. While one is in flight the
+	 * newest frame waits, so the device always ends up showing the last one. */
 	led_src = udp_listen(RK3_LED_UDP_PORT, ^(const uint8_t *buf, size_t n) {
-		uint8_t f[64] = { CMD_WRITE_IO };
-		if (led_busy) return;
-		memcpy(f + 1, buf, n > 63 ? 63 : n);
-		led_busy = true;
-		ctl_write(f, sizeof f, ^(IOReturn st) { (void)st; led_busy = false; });
+		memset(led_frame, 0, sizeof led_frame);
+		led_frame[0] = CMD_WRITE_IO;
+		memcpy(led_frame + 1, buf, n > 63 ? 63 : n);
+		led_pending = true;
+		led_send();
 	});
 	if (!led_src) LOG("cannot bind the LED port; display control is off this session");
 
 	/* Bytes for the MIDI OUT jack, from the MIDI helper. A datagram is raw MIDI;
 	 * it goes out as one MIDI_WRITE: command, port, length, data. The pipe keeps
-	 * them in order.
-	 * ponytail: no flow control. The jack drains 3125 bytes a second, so a long
-	 * SysEx dump can overrun the device. Pace on the MIDI_WRITE replies if that matters. */
+	 * them in order. */
 	midi_out_src = udp_listen(RK3_MIDI_OUT_UDP_PORT, ^(const uint8_t *buf, size_t n) {
 		uint8_t f[64] = { CMD_MIDI_WRITE, 0, (uint8_t)(n > 61 ? 61 : n) };
 		memcpy(f + 3, buf, f[2]);
@@ -795,7 +803,7 @@ static void close_locked(void)
 	if (led_src) { dispatch_source_cancel(led_src); led_src = nil; }
 	if (midi_out_src) { dispatch_source_cancel(midi_out_src); midi_out_src = nil; }
 	if (midi_fd >= 0) { close(midi_fd); midi_fd = -1; }
-	led_busy = false;
+	led_busy = led_pending = false;
 	if (iface) {
 		[cmd_in abortWithOption:IOUSBHostAbortOptionSynchronous error:nil];
 		[cmd_out abortWithOption:IOUSBHostAbortOptionSynchronous error:nil];
@@ -823,7 +831,7 @@ bool rk3h_open(int r)
 	IOUSBHostInterface *i = [[IOUSBHostInterface alloc] initWithIOService:s options:IOUSBHostObjectInitOptionsNone
 			queue:q error:&err interestHandler:^(IOUSBHostObject *o, uint32_t type, void *arg) {
 		(void)o; (void)arg;
-		if (type == kIOMessageServiceIsTerminated) {       /* unplugged */
+		if (type == kIOMessageServiceIsTerminated) {
 			LOG("device removed");
 			dead = true;
 			stop_streaming();
@@ -884,7 +892,7 @@ static bool send_params(bool stop)
 		__block bool sent = false;
 		dispatch_sync(q, ^{
 			if (!iface || dead) return;
-			while (dispatch_semaphore_wait(params_sem, DISPATCH_TIME_NOW) == 0) { }   /* drain stale answers */
+			while (dispatch_semaphore_wait(params_sem, DISPATCH_TIME_NOW) == 0) { }
 			params_answer = -1;
 			ctl_write((uint8_t[]){ CMD_AUDIO_PARAMS, code, depth, bpp & 0xff, bpp >> 8, 1 }, 6, nil);
 			sent = true;
@@ -917,7 +925,7 @@ bool rk3h_audio_start(void)
 	__block bool running = false, can = false;
 	dispatch_sync(q, ^{
 		wanted = true;
-		stop_gen++;                       /* cancels a pending linger stop */
+		stop_gen++;
 		running = streaming;
 		can = iface && !dead;
 		if (!streaming && can)            /* fresh start: do not replay audio from the last session */
@@ -958,10 +966,12 @@ bool rk3h_set_rate(int r)
 	return true;
 }
 
-/* USB stopped streaming under us: a request was aborted that we did not abort (a
- * bus reset, for example) or a pipe refused a request. Restart once per stream,
- * waiting longer after each restart that did not last. Runs on q. */
-static void restart_later(void)
+/* The stream cannot go on: a request was aborted that we did not abort (a bus
+ * reset or a wake from sleep, for example), a pipe refused a request, or the
+ * byte stream lost its alignment. Restart once per stream, however many
+ * requests report the same fault, waiting longer after each restart that did
+ * not last. Runs on q. */
+static void restart_later(const char *why)
 {
 	static uint32_t scheduled_gen, tries;
 	static uint64_t last;
@@ -970,12 +980,12 @@ static void restart_later(void)
 	uint64_t now = mach_absolute_time();
 	if (last && (now - last) / nominal_tpf() > 10.0 * rate) tries = 0;   /* the last one held for 10 s */
 	last = now;
-	uint32_t wait_ms = 200 * tries;        /* the first one is immediate */
+	uint32_t wait_ms = 200 * tries;
 	if (tries < 10) tries++;
 	restarts++;
-	LOG("USB stopped streaming, restarting in %u ms", wait_ms);
+	LOG("restarting the stream in %u ms: %{public}s", wait_ms, why);
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait_ms * NSEC_PER_MSEC), q, ^{
-		if (gen != stream_gen || !streaming) return;      /* stopped or restarted meanwhile */
+		if (gen != stream_gen || !streaming) return;
 		stop_streaming();
 		if (!wanted || dead) return;
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ bring_up(); });
