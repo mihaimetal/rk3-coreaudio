@@ -56,6 +56,14 @@
  */
 #define RK3_CTL_UDP_PORT 17892
 
+/*
+ * Loopback UDP port the audio engine listens on for the MIDI OUT jack. A
+ * datagram is up to 61 raw MIDI bytes; the engine sends it to the device as one
+ * EP1_CMD_MIDI_WRITE. Bytes from the MIDI IN jack arrive the other way, as
+ * EP1_CMD_MIDI_READ reports on RK3_MIDI_UDP_PORT.
+ */
+#define RK3_MIDI_OUT_UDP_PORT 17893
+
 struct rk3_midi;
 
 /*
@@ -126,6 +134,25 @@ int  rk3_midi_calib_finish(struct rk3_midi *m, int axis, int *out_lo, int *out_h
  * device directly). Returns 0 on success, -1 if the destination can't be made.
  */
 int rk3_midi_enable_clock_sync(struct rk3_midi *m, const char *dest_name);
+
+/*
+ * Publish the device's DIN jacks: a virtual source `in_name` that carries what
+ * arrives at MIDI IN, and a virtual destination `out_name` whose messages leave
+ * through MIDI OUT. Both travel through the audio engine, which owns USB: in as
+ * EP1_CMD_MIDI_READ reports fed to rk3_midi_dispatch, out as datagrams to
+ * RK3_MIDI_OUT_UDP_PORT. Returns 0 on success, -1 otherwise.
+ */
+int rk3_midi_enable_jacks(struct rk3_midi *m, const char *in_name, const char *out_name);
+
+/*
+ * Turns the byte stream of a MIDI wire into whole messages, since a report from
+ * the device can end in the middle of one. Feed one byte; returns the length of
+ * the message now in `out` (1..3), or 0 if the byte completed nothing. Handles
+ * running status and real-time bytes inside other messages. SysEx passes
+ * through one byte at a time. Zero the struct to start.
+ */
+struct rk3_midi_parser { uint8_t status, data[2]; int n, need; };
+int rk3_midi_parse(struct rk3_midi_parser *p, uint8_t b, uint8_t out[3]);
 
 /* Tear down the virtual source/destination and client. Safe on NULL. */
 void rk3_midi_close(struct rk3_midi *m);

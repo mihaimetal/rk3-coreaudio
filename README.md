@@ -17,8 +17,13 @@ What you get:
 - **2-in / 2-out USB audio** at 44.1 / 48 / 96 / 192 kHz, switchable live in
   Audio MIDI Setup. Appears as a standard CoreAudio device usable by Reaper,
   the system, or any audio app.
-- **Round-trip latency** — ~12–15 ms loopback at 48 kHz / 64-frame buffer. This
-  is **not yet low and needs improvement** (see `docs/HANDOFF_LATENCY2.md`).
+- **Latency.** The driver adds 8 ms to the IO buffer at any rate: 6.5 ms on
+  the input side and 1.5 ms on the output side. With a 64-frame buffer at 48 kHz
+  that is about 9.3 ms from input to output, plus the device's converters. This
+  is the budget in `plugin/rk3_device.c`, not a loopback measurement.
+- **MIDI jacks.** The DIN connectors are published as the CoreMIDI source
+  **"RigKontrol 3 MIDI In"** and the destination **"RigKontrol 3 MIDI Out"**.
+  Not yet tested with a MIDI device attached.
 - **MIDI foot controls** — the 9 foot buttons and the pedals are published as a
   CoreMIDI source named **"RigKontrol 3"** (buttons → CC20–28; built-in treadle →
   CC11; the two rear expression-pedal jacks → CC12 / CC13). Always on; works with
@@ -155,8 +160,12 @@ that ordering if you script your own install.
 
 - `usb_iokit.c`, `caiaq_protocol.c`, `codec_mode2.c` — USB transport (IOUSBLib),
   the caiaq vendor protocol, and the mode-2 sample codec.
-- `rk3_engine.c` — the isochronous audio engine (capture + free-running output
-  rings, the OUT 4-byte phase seed, the fill servo) plus the MIDI/LED relay.
+- `rk3_host.m`: the audio engine on the IOUSBHost framework: 1 ms
+  isochronous requests, rings indexed by sample time, a clock locked to the
+  capture stream, playback paced by capture, plus the MIDI and LED relay.
+  `tools/hosttest.m` runs it without coreaudiod.
+- `rk3_engine.c`: the earlier IOUSBLib engine, still used by the standalone
+  tools.
 - `plugin/rk3_device.c` — the AudioServerPlugin (device, streams, volume/mute,
   multi-rate, clock).
 - `rk3_midi.c` + `tools/rk3midihelper.c` — decode foot controls → CC and publish

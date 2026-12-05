@@ -1,5 +1,10 @@
 # RK3 CoreAudio — LATENCY HANDOFF (for a fresh agent after /clear)
 
+> **Superseded.** The plug-in no longer uses the engine this document tunes
+> (`rk3_engine.c`). It runs `rk3_host.m`, whose latency budget is the two safety
+> offsets in `plugin/rk3_device.c`. This file is kept as a record of what was
+> measured on the old engine.
+
 **Your one job:** reduce the round-trip audio latency of the RigKontrol 3 CoreAudio
 driver, guided by what we learned reverse-engineering NI's own macOS driver. Read this
 whole file first — it is self-contained. The broader project state is in `HANDOFF.md`

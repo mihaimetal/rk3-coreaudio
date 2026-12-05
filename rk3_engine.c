@@ -22,6 +22,9 @@ static os_log_t eng_log(void)
 	dispatch_once(&once, ^{ l = os_log_create("com.mihai.rk3", "engine"); });
 	return l;
 }
+#ifndef RK3_CLK_LOG
+#define RK3_CLK_LOG 0
+#endif
 #define ELOG(fmt, ...) os_log(eng_log(), "[rk3] " fmt, ##__VA_ARGS__)
 
 /* ---- ring helpers (single producer + single consumer per ring) ------- */
@@ -217,13 +220,43 @@ static UInt64 schedule_frame(struct rk3_engine *e, UInt64 want)
 	return want;
 }
 
+/*
+ * Storm breaker. A chain whose transfers keep completing with an error, and are
+ * resubmitted at once, spins this thread at full speed inside coreaudiod. After
+ * RK3_MAX_BAD failed completions in a row (about 0.1-0.25 s of solid failure),
+ * or as soon as the device is gone, stop resubmitting and raise stream_fault so
+ * the owner can restart the stream. Returns 1 if the caller must not resubmit.
+ * A short packet (kIOReturnUnderrun) is normal on the capture side.
+ */
+#define RK3_MAX_BAD 64
+static int iso_failed(struct rk3_engine *e, IOReturn result, int *bad, const char *dir)
+{
+	if (atomic_load_explicit(&e->stream_fault, memory_order_relaxed))
+		return 1;
+	if (result == kIOReturnSuccess || result == kIOReturnUnderrun) {
+		*bad = 0;
+		return 0;
+	}
+	int gone = (result == kIOReturnNoDevice || result == kIOReturnNotAttached);
+	if (!gone && ++*bad < RK3_MAX_BAD)
+		return 0;
+	if (gone)
+		atomic_store_explicit(&e->usb_dead, 1, memory_order_release);
+	atomic_store_explicit(&e->stream_fault, 1, memory_order_release);
+	ELOG("isoc %{public}s: %{public}s (result=0x%08x); chains stopped",
+	     dir, gone ? "device gone" : "repeated failures", result);
+	return 1;
+}
+
 static void in_done(void *refcon, IOReturn result, void *arg0)
 {
 	struct rk3_iso_xfer *x = refcon;
 	struct rk3_engine *e = x->e;
-	(void)result; (void)arg0;
+	(void)arg0;
 
 	if (!atomic_load_explicit(&e->audio_running, memory_order_acquire))
+		return;
+	if (iso_failed(e, result, &e->in_bad, "IN"))
 		return;
 
 	/* Deinterleave each microframe into a scratch then push to the cap ring. */
@@ -350,8 +383,10 @@ static void out_done(void *refcon, IOReturn result, void *arg0)
 {
 	struct rk3_iso_xfer *x = refcon;
 	struct rk3_engine *e = x->e;
-	(void)result; (void)arg0;
+	(void)arg0;
 	if (!atomic_load_explicit(&e->audio_running, memory_order_acquire))
+		return;
+	if (iso_failed(e, result, &e->out_bad, "OUT"))
 		return;
 	x->frame_start += (UInt64)RK3_N_OUT_XFERS * RK3_OUT_FRAME_STRIDE;
 	fill_out(e, x);
@@ -389,6 +424,15 @@ static void out_done(void *refcon, IOReturn result, void *arg0)
 		unsigned ofmin = e->out_fill_min, cfmin = e->cap_fill_min;
 		e->out_fill_min = ~0u;
 		e->cap_fill_min = ~0u;
+		/* This runs on the real-time completion thread, so stay quiet while the
+		 * stream is healthy: log only when a counter moved in the last second.
+		 * Build with -DRK3_CLK_LOG=1 for the every-second line when tuning. */
+		unsigned trouble = atomic_load(&e->pb_underruns) + atomic_load(&e->cap_overruns)
+				 + atomic_load(&e->pb_overruns)
+				 + (unsigned)(e->in_errs + e->out_errs + e->out_drops);
+		int changed = trouble != e->dbg_trouble;
+		e->dbg_trouble = trouble;
+		if (RK3_CLK_LOG || changed)
 		ELOG("clk: out_fill=%u (min %u) cap_fill=%u (min %u)  dev_rate=%.2f Hz (nominal %d)  underruns=%u",
 		     fill, ofmin == ~0u ? 0 : ofmin, capfill, cfmin == ~0u ? 0 : cfmin,
 		     rate, e->rate, atomic_load(&e->pb_underruns));
@@ -985,6 +1029,9 @@ static void reset_audio_state(struct rk3_engine *e)
 	e->pat_head = e->pat_tail = e->out_acc = 0;
 	e->pat_stage_off = RK3_FRAMES_PER_XFER;   /* force a pop on first OUT fill */
 	e->in_errs = e->out_errs = e->out_drops = 0;
+	e->in_bad = e->out_bad = 0;
+	e->dbg_trouble = 0;
+	atomic_store(&e->stream_fault, 0);
 
 	/*
 	 * Capture ring empty. Playback ring empty + ungated: the engine sends
@@ -1086,7 +1133,18 @@ int rk3_engine_open(struct rk3_engine *e, int rate)
 	/* Handshake: identifies the device and yields data_alignment for bpp.
 	 * AUDIO_PARAMS is deferred to audio_start (no audio format set while idle,
 	 * mirroring the proven standalone MIDI path). */
-	if (caiaq_get_device_info(&e->usb, &spec) != 0) {
+	/*
+	 * If the previous owner died with a read armed on EP 0x81 (coreaudiod killed
+	 * on reinstall, or a crash), the endpoint's data toggle is out of step and
+	 * the device's reply never arrives. Resync the pipe before each attempt,
+	 * the same recovery audio_start uses for AUDIO_PARAMS.
+	 */
+	int info_rc = -1;
+	for (int attempt = 0; attempt < 3 && info_rc != 0; attempt++) {
+		(*e->usb.intf)->ClearPipeStallBothEnds(e->usb.intf, e->usb.pipe_cmd_in);
+		info_rc = caiaq_get_device_info(&e->usb, &spec);
+	}
+	if (info_rc != 0) {
 		rk3_usb_close(&e->usb);
 		return -1;
 	}
@@ -1232,6 +1290,11 @@ void rk3_engine_close(struct rk3_engine *e)
 int rk3_engine_usb_dead(struct rk3_engine *e)
 {
 	return atomic_load_explicit(&e->usb_dead, memory_order_acquire);
+}
+
+int rk3_engine_stream_fault(struct rk3_engine *e)
+{
+	return atomic_load_explicit(&e->stream_fault, memory_order_acquire);
 }
 
 /* ---- composites (preserve the original one-shot API for the tools) --- */
