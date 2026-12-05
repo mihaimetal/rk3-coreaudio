@@ -21,7 +21,7 @@ MIDI_PROBE_BUNDLE := $(BUILD)/RK3MidiProbe.driver
 DRIVER_BUNDLE := $(BUILD)/RigKontrol3.driver
 ENGINE_SRC := usb_iokit.c caiaq_protocol.c codec_mode2.c rk3_engine.c
 
-.PHONY: all usbprobe handshake codectest stream epdump test clean \
+.PHONY: hoststream all usbprobe handshake codectest stream epdump test clean \
         sandboxprobe install-probe uninstall-probe probe-log \
         midiprobe install-midi-probe uninstall-midi-probe midi-probe-log \
         driver install-driver uninstall-driver driver-log rk3midi rk3led \
@@ -127,6 +127,13 @@ uninstall-midihelper:
 
 midihelper-log:
 	@tail -n 50 /tmp/rk3midihelper.log 2>/dev/null || echo "(no log yet)"
+
+# IOUSBHost transport experiment (small isoc requests on a dispatch queue).
+# Needs the device free: sudo make uninstall-driver first.
+hoststream: $(BUILD)/hoststream
+$(BUILD)/hoststream: tools/hoststream.m codec_mode2.c codec_mode2.h | $(BUILD)
+	$(CC) $(CFLAGS) tools/hoststream.m codec_mode2.c -framework Foundation \
+		-framework IOKit -framework IOUSBHost -o $@
 
 # Config-descriptor / isoc endpoint sync-type dump (no audio).
 $(BUILD)/epdump: tools/epdump.c usb_iokit.c usb_iokit.h | $(BUILD)
