@@ -1,6 +1,7 @@
 // RK3 Mapper: edits the rk3-coreaudio MIDI mapping, replacing NI Controller Editor.
 import SwiftUI
 import CoreMIDI
+import UniformTypeIdentifiers
 
 // MARK: - Helper process (src/tools/rk3midihelper.c)
 
@@ -49,8 +50,8 @@ enum Helper {
 
 final class MIDIMonitor: ObservableObject {
     static let sourceName = "RigKontrol 3"
-    @Published var values: [Int: Int] = [:]   // CC number -> last value
-    @Published var flash: Set<Int> = []       // CCs seen in the last 250 ms (tap pulses are 127 then 0)
+    @Published var values: [String: Int] = [:]   // MsgType.key -> last value
+    @Published var flash: Set<String> = []       // keys seen in the last 250 ms (tap pulses are value then rest)
     @Published var connected = false
     private var client = MIDIClientRef()
     private var port = MIDIPortRef()
@@ -61,8 +62,8 @@ final class MIDIMonitor: ObservableObject {
             DispatchQueue.main.async { self?.connect() }
         }
         MIDIInputPortCreateWithProtocol(client, "in" as CFString, ._1_0, &port) { [weak self] list, _ in
-            let ccs = Self.controlChanges(list)
-            if !ccs.isEmpty { DispatchQueue.main.async { self?.apply(ccs) } }
+            let msgs = Self.messages(list)
+            if !msgs.isEmpty { DispatchQueue.main.async { self?.apply(msgs) } }
         }
         connect()
     }
@@ -78,18 +79,18 @@ final class MIDIMonitor: ObservableObject {
         connected = !sources.isEmpty
     }
 
-    private func apply(_ ccs: [(Int, Int)]) {
-        for (cc, v) in ccs {
-            values[cc] = v
-            flash.insert(cc)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.flash.remove(cc) }
+    private func apply(_ msgs: [(String, Int)]) {
+        for (key, v) in msgs {
+            values[key] = v
+            flash.insert(key)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.flash.remove(key) }
         }
     }
 
-    // MIDI 1.0 control changes out of a UMP event list.
-    static func controlChanges(_ list: UnsafePointer<MIDIEventList>) -> [(Int, Int)] {
+    // MIDI 1.0 channel and transport messages out of a UMP event list, as (MsgType.key, value).
+    static func messages(_ list: UnsafePointer<MIDIEventList>) -> [(String, Int)] {
         let wordsPerType = [1, 1, 1, 2, 2, 4, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4]
-        var out: [(Int, Int)] = []
+        var out: [(String, Int)] = []
         for pkt in list.unsafeSequence() {
             let n = Int(pkt.pointee.wordCount)
             withUnsafeBytes(of: pkt.pointee.words) { raw in
@@ -97,8 +98,26 @@ final class MIDIMonitor: ObservableObject {
                 var i = 0
                 while i < n {
                     let word = w[i]
-                    if word >> 28 == 0x2, (word >> 20) & 0xF == 0xB {
-                        out.append((Int((word >> 8) & 0x7F), Int(word & 0x7F)))
+                    let d1 = Int((word >> 8) & 0x7F), d2 = Int(word & 0x7F)
+                    if word >> 28 == 0x2 {
+                        switch (word >> 20) & 0xF {
+                        case 0x8: out.append((MsgType.note.key(d1), 0))
+                        case 0x9: out.append((MsgType.note.key(d1), d2))
+                        case 0xA: out.append((MsgType.polyat.key(d1), d2))
+                        case 0xB: out.append((MsgType.cc.key(d1), d2))
+                        case 0xC: out.append((MsgType.program.key(0), d1))
+                        case 0xD: out.append((MsgType.chanat.key(0), d1))
+                        case 0xE: out.append((MsgType.pitchbend.key(0), d1 | d2 << 7))
+                        default: break
+                        }
+                    } else if word >> 28 == 0x1 {
+                        switch (word >> 16) & 0xFF {
+                        case 0xF2: out.append((MsgType.songpos.key(0), d1 | d2 << 7))
+                        case 0xFA: out.append((MsgType.start.key(0), 1))
+                        case 0xFB: out.append((MsgType.continue.key(0), 1))
+                        case 0xFC: out.append((MsgType.stop.key(0), 1))
+                        default: break
+                        }
                     }
                     i += wordsPerType[Int(word >> 28)]
                 }
@@ -106,6 +125,11 @@ final class MIDIMonitor: ObservableObject {
         }
         return out
     }
+}
+
+extension MsgType {
+    /// Key of this message in MIDIMonitor: the type, plus the number where there is one.
+    func key(_ number: Int) -> String { hasNumber ? "\(rawValue)\(number)" : rawValue }
 }
 
 // MARK: - App state
@@ -143,6 +167,59 @@ final class AppModel: ObservableObject {
     func resetDefaults() {
         config = RK3Config()
         status = "Defaults loaded. Save to apply them."
+    }
+
+    // Templates are mappings saved next to midi.conf. Opening one replaces the
+    // controls and keeps this pedal's calibration, which belongs to the hardware.
+    private func adopt(_ t: RK3Config, _ name: String) {
+        var t = t
+        for p in Pedal.allCases where t.jackSwitch[p] == nil && config.jackSwitch[p] == nil {
+            t.pedals[p]!.calibMin = config.pedals[p]!.calibMin
+            t.pedals[p]!.calibMax = config.pedals[p]!.calibMax
+        }
+        config = t
+        status = "Loaded \(name). Save to apply it."
+    }
+
+    func openTemplate() {
+        let panel = NSOpenPanel()
+        try? FileManager.default.createDirectory(at: RK3Config.templatesURL, withIntermediateDirectories: true)
+        panel.directoryURL = RK3Config.templatesURL
+        panel.allowedContentTypes = [.init(filenameExtension: "conf")!]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        adopt(RK3Config.load(from: url), url.deletingPathExtension().lastPathComponent)
+    }
+
+    func saveTemplate() {
+        let panel = NSSavePanel()
+        try? FileManager.default.createDirectory(at: RK3Config.templatesURL, withIntermediateDirectories: true)
+        panel.directoryURL = RK3Config.templatesURL
+        panel.nameFieldStringValue = "Template.conf"
+        panel.allowedContentTypes = [.init(filenameExtension: "conf")!]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try config.save(to: url)
+            status = "Template saved as \(url.lastPathComponent)"
+        } catch {
+            status = "Save failed: \(error.localizedDescription)"
+        }
+    }
+
+    func loadNIDefaults() {
+        config = RK3Config.niDefaults(base: config)
+        status = "Controller Editor's factory mapping loaded. Save to apply it."
+    }
+
+    func importNI() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose a Controller Editor template (.ncg) or configuration (.ncs)"
+        panel.allowedContentTypes = ["ncg", "ncs"].map { .init(filenameExtension: $0)! }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let data = try? Data(contentsOf: url), let t = RK3Config.importNI(data, base: config) else {
+            status = "\(url.lastPathComponent) is not a Rig Kontrol 3 template"
+            return
+        }
+        adopt(t, url.lastPathComponent)
     }
 
     // The helper captures raw min/max for 6 s and writes them into midi.conf itself.
@@ -197,6 +274,13 @@ struct RK3MapperApp: App {
                     .disabled(!model.dirty)
                 Button("Revert to Saved") { model.revert() }
                     .disabled(!model.dirty)
+                Divider()
+                Button("Open Template…") { model.openTemplate() }
+                    .keyboardShortcut("o")
+                Button("Save as Template…") { model.saveTemplate() }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                Button("Import Controller Editor Template…") { model.importNI() }
+                Button("Load Controller Editor Defaults") { model.loadNIDefaults() }
                 Divider()
                 Button("Reset to Defaults") { model.resetDefaults() }
             }
@@ -275,15 +359,23 @@ struct InspectorView: View {
             header
             Form {
                 switch model.selected {
-                case .button(let i): buttonSections(i)
+                case .button(let i): buttonSections($model.config.buttons[i])
                 case .pedal(let p): pedalSections(p)
                 }
                 Section {
                     Picker("MIDI channel", selection: $model.config.channel) {
                         ForEach(1...16, id: \.self) { Text("\($0)").tag($0) }
                     }
+                    Picker("Send to", selection: $model.config.output) {
+                        ForEach(Output.allCases) { Text($0.title).tag($0) }
+                    }
+                    Picker("Display shows", selection: $model.config.display) {
+                        ForEach(Display.allCases) { Text($0.title).tag($0) }
+                    }
+                } header: {
+                    Text("All controls")
                 } footer: {
-                    Text("Every control sends on this channel.")
+                    Text("Controls send on this channel unless they have their own.")
                 }
             }
             .formStyle(.grouped)
@@ -297,8 +389,9 @@ struct InspectorView: View {
             switch model.selected {
             case .button(let i):
                 let b = model.config.buttons[i]
-                return ("circle.circle.fill", i == 8 ? "Toe switch" : "Switch \(i + 1)", i == 8 ? "Switch 9, under the treadle" : "Foot switch", b.mode == .off ? "Off" : "CC \(b.cc)")
+                return ("circle.circle.fill", i == 8 ? "Toe switch" : "Switch \(i + 1)", i == 8 ? "Switch 9, under the treadle" : "Foot switch", b.type.chip(b.cc))
             case .pedal(let p):
+                if let j = model.config.jackSwitch[p] { return ("circle.circle.fill", p.title, "Footswitch", j.type.chip(j.cc)) }
                 return ("slider.vertical.3", p.title, "Expression pedal", model.config.pedals[p]!.chipText)
             }
         }()
@@ -321,22 +414,72 @@ struct InspectorView: View {
         .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 6)
     }
 
-    @ViewBuilder private func buttonSections(_ i: Int) -> some View {
-        let b = $model.config.buttons[i]
-        let mode = b.wrappedValue.mode
+    private func channelPicker(_ ch: Binding<Int?>) -> some View {
+        Picker("Channel", selection: ch) {
+            Text("Global (\(model.config.channel))").tag(Int?.none)
+            ForEach(1...16, id: \.self) { Text("\($0)").tag(Int?.some($0)) }
+        }
+    }
+
+    // Modes a type can use: Note toggles or gates, Pitchbend has no Inc, and
+    // messages without a value can only be triggered.
+    private static func modes(for t: MsgType) -> [ButtonMode] {
+        switch t {
+        case .start, .continue, .stop, .off: [.trigger]
+        case .note: [.momentary, .toggle, .hold, .tap]
+        case .pitchbend, .songpos: [.momentary, .toggle, .trigger]
+        default: ButtonMode.allCases
+        }
+    }
+
+    @ViewBuilder private func buttonSections(_ b: Binding<ButtonMap>, hasLED: Bool = true) -> some View {
+        let v = b.wrappedValue
+        let top = v.type.maxValue
         Section {
-            Picker("Type", selection: b.mode) {
-                ForEach(ButtonMode.allCases) { Text($0.rawValue.capitalized).tag($0) }
+            Picker("Type", selection: b.type) {
+                ForEach(MsgType.allCases) { Text($0.title).tag($0) }
             }
-            if mode != .off {
-                NumberField(title: "CC number", value: b.cc)
+            if v.type.hasNumber {
+                NumberField(title: v.type == .cc ? "CC number" : "Note", value: b.cc)
+            }
+            if v.type.hasChannel { channelPicker(b.channel) }
+            if v.type.hasValue {
+                Picker("Mode", selection: b.mode) {
+                    ForEach(Self.modes(for: v.type)) { Text($0.title).tag($0) }
+                }
             }
         } footer: {
-            Text(Self.help[mode]!)
+            Text(v.type == .off ? "The switch sends nothing." : !v.type.hasValue ? "Sent once on each press." : Self.help[v.mode]!)
         }
-        if mode == .hold || mode == .tap {
+        .onChange(of: v.type) { _, t in
+            if !Self.modes(for: t).contains(b.wrappedValue.mode) { b.wrappedValue.mode = Self.modes(for: t)[0] }
+            if b.wrappedValue.value > t.maxValue || t.maxValue != top { b.wrappedValue.value = t.maxValue }
+            if b.wrappedValue.max > t.maxValue || t.maxValue != top { b.wrappedValue.max = t.maxValue }
+        }
+        if v.type.hasValue {
+            Section("Values") {
+                if v.mode == .inc {
+                    NumberField(title: "From", value: b.min, range: 0...top)
+                    NumberField(title: "To", value: b.max, range: 0...top)
+                    NumberField(title: "Step", value: b.step, range: -127...127)
+                    Toggle("Wrap around", isOn: b.wrap)
+                } else {
+                    NumberField(title: v.mode == .trigger ? "Value" : "On value", value: b.value, range: 0...top)
+                    if v.mode != .trigger {
+                        NumberField(title: "Off value", value: b.rest, range: 0...top)
+                    }
+                }
+                if [.toggle, .trigger, .inc].contains(v.mode) {
+                    Picker("Action on", selection: b.onUp) {
+                        Text("Down").tag(false)
+                        Text("Up").tag(true)
+                    }
+                }
+            }
+        }
+        if v.mode == .hold || v.mode == .tap, v.type.hasNumber {
             Section("Long press") {
-                LabeledContent("CC number") {
+                LabeledContent(v.type == .cc ? "CC number" : "Note") {
                     TextField("", value: b.longCC, format: .number, prompt: Text("none"))
                         .labelsHidden().multilineTextAlignment(.trailing)
                         .textFieldStyle(.roundedBorder).frame(width: 64)
@@ -344,36 +487,90 @@ struct InspectorView: View {
                 NumberField(title: "Hold time (ms)", value: b.timeMs, range: 1...10000, step: 50)
             }
         }
+        if v.type != .off && hasLED {
+            Section {
+                Picker("LED on", selection: b.ledIn) {
+                    Text("For MIDI out").tag(false)
+                    Text("For MIDI in").tag(true)
+                }
+            } footer: {
+                Text(v.ledIn
+                     ? "The LED shows what the host last sent back for this control, so it follows changes made on screen."
+                     : "The LED shows the switch's own state. The host can still set a toggle by sending the same message back.")
+            }
+        }
     }
 
     private static let help: [ButtonMode: String] = [
-        .momentary: "Sends 127 on press and 0 on release.",
-        .toggle: "Each press flips between 127 and 0.",
-        .hold: "Sends the CC like Momentary, plus the long-press CC when held past the hold time.",
-        .tap: "A quick tap sends the CC. Holding past the hold time sends the long-press CC instead.",
-        .off: "The switch sends nothing.",
+        .momentary: "Sends the on value on press and the off value on release.",
+        .toggle: "Each press flips between the on and off values.",
+        .trigger: "Sends the value on each press. Nothing on release.",
+        .inc: "Each press adds the step to the last value, within the range.",
+        .hold: "Works like Gate, and also sends the long-press number when held past the hold time.",
+        .tap: "A quick tap sends the number. Holding past the hold time sends the long-press number instead.",
     ]
 
     @ViewBuilder private func pedalSections(_ p: Pedal) -> some View {
         let m = Binding(get: { model.config.pedals[p]! }, set: { model.config.pedals[p] = $0 })
+        let v = m.wrappedValue
+        let top = v.type.maxValue
         let hasSwitch = Binding(get: { m.wrappedValue.switchCC != nil },
                                 set: { m.wrappedValue.switchCC = $0 ? 64 : nil })
+        let outMax = Binding(get: { m.wrappedValue.outMax ?? top },
+                             set: { m.wrappedValue.outMax = $0 == top ? nil : $0 })
+        let isSwitch = Binding(get: { model.config.jackSwitch[p] != nil },
+                               set: { model.config.jackSwitch[p] = $0 ? ButtonMap(mode: .toggle, cc: 64) : nil })
+        if p != .treadle {
+            Section {
+                Toggle("A footswitch is plugged in", isOn: isSwitch)
+            } footer: {
+                Text("Treats this jack as one more switch. Start with the footswitch released: the helper takes the first reading as the released position.")
+            }
+        }
+        if isSwitch.wrappedValue {
+            buttonSections(Binding(get: { model.config.jackSwitch[p] ?? ButtonMap(cc: 64) },
+                                   set: { model.config.jackSwitch[p] = $0 }), hasLED: false)
+        } else {
+            pedalBody(p, m, top: top, outMax: outMax, hasSwitch: hasSwitch)
+        }
+    }
+
+    @ViewBuilder private func pedalBody(_ p: Pedal, _ m: Binding<PedalMap>, top: Int, outMax: Binding<Int>,
+                                        hasSwitch: Binding<Bool>) -> some View {
+        let v = m.wrappedValue
         Section {
-            Toggle("Send position as CC", isOn: m.enabled)
-            if m.wrappedValue.enabled {
-                NumberField(title: "CC number", value: m.cc)
+            Picker("Type", selection: m.type) {
+                ForEach(MsgType.pedalTypes) { Text($0.title).tag($0) }
+            }
+            if v.enabled {
+                if v.type.hasNumber { NumberField(title: v.type == .cc ? "CC number" : "Note", value: m.cc) }
+                channelPicker(m.channel)
+                NumberField(title: "Heel value", value: m.outMin, range: 0...top)
+                NumberField(title: "Toe value", value: outMax, range: 0...top)
                 LabeledContent("Live") {
-                    let v = midi.values[m.wrappedValue.cc] ?? 0
+                    let live = midi.values[v.type.key(v.cc)] ?? 0
                     HStack(spacing: 8) {
-                        ProgressView(value: Double(v), total: 127).frame(width: 110)
-                        Text("\(v)").monospacedDigit().foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
+                        // Drawn by hand: ProgressView eases to each new value and trails the pedal.
+                        Capsule().fill(Color.white.opacity(0.12))
+                            .overlay(alignment: .leading) {
+                                Capsule().fill(Theme.accent).frame(width: 96 * Double(min(live, top)) / Double(top))
+                            }
+                            .frame(width: 96, height: 5)
+                        Text("\(live)").monospacedDigit().foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
                     }
                 }
             }
+        } footer: {
+            if v.enabled { Text("A heel value above the toe value inverts the pedal.") }
+        }
+        .onChange(of: v.type) { _, t in
+            m.wrappedValue.outMax = nil
+            if m.wrappedValue.outMin > t.maxValue { m.wrappedValue.outMin = 0 }
         }
         Section {
             NumberField(title: "Minimum", value: m.calibMin, range: 0...65535)
             NumberField(title: "Maximum", value: m.calibMax, range: 0...65535)
+            NumberField(title: "Dead zone (%)", value: m.dead, range: 0...40)
             Button {
                 model.calibrate(p)
             } label: {
@@ -384,7 +581,7 @@ struct InspectorView: View {
         } header: {
             Text("Calibration")
         } footer: {
-            Text("Raw sensor readings at the two ends of the pedal's travel. Calibrate measures them for 6 seconds.")
+            Text("Raw sensor readings at the two ends of the pedal's travel. Calibrate measures them for 6 seconds. The dead zone is the part of the travel at each end that already counts as the end.")
         }
         Section {
             Toggle("Send an on/off CC too", isOn: hasSwitch)
@@ -400,7 +597,6 @@ struct InspectorView: View {
     }
 }
 
-/// Integer field with a stepper, clamped to `range`.
 struct NumberField: View {
     let title: String
     @Binding var value: Int
@@ -424,7 +620,7 @@ struct NumberField: View {
 }
 
 extension PedalMap {
-    var chipText: String { enabled ? "CC \(cc)" : (switchCC.map { "SW \($0)" } ?? "Off") }
+    var chipText: String { enabled ? type.chip(cc) : (switchCC.map { "SW \($0)" } ?? "Off") }
 }
 
 // MARK: - Device drawing (laid out like NI Controller Editor's RK3 view)
@@ -487,8 +683,8 @@ struct DeviceView: View {
                 .background(Circle().fill(Color.black))
                 .frame(width: 12, height: 12)
             Text(name).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white.opacity(0.55))
-            Chip(text: config.pedals[p]!.chipText, selected: selected == .pedal(p),
-                 dimmed: config.pedals[p]!.chipText == "Off")
+            let text = config.jackSwitch[p].map { $0.type.chip($0.cc) } ?? config.pedals[p]!.chipText
+            Chip(text: text, selected: selected == .pedal(p), dimmed: text == "Off")
         }
         .contentShape(Rectangle())
         .onTapGesture { selected = .pedal(p) }
@@ -496,7 +692,7 @@ struct DeviceView: View {
 
     private func switchCell(_ i: Int) -> some View {
         let b = config.buttons[i]
-        let lit = b.mode != .off && (midi.flash.contains(b.cc) || (midi.values[b.cc] ?? 0) > 0)
+        let lit = isLit(b)
         return Well(selected: selected == .button(i)) {
             VStack(spacing: 8) {
                 HStack {
@@ -507,7 +703,7 @@ struct DeviceView: View {
                 }
                 .padding(.horizontal, 11)
                 FootSwitch(pressed: lit)
-                Chip(text: b.mode == .off ? "Off" : "CC \(b.cc)", selected: selected == .button(i), dimmed: b.mode == .off)
+                Chip(text: b.type.chip(b.cc), selected: selected == .button(i), dimmed: b.type == .off)
             }
         }
         .onTapGesture { selected = .button(i) }
@@ -520,21 +716,32 @@ struct DeviceView: View {
             level: level(.treadle),
             chip: config.pedals[.treadle]!.chipText,
             selected: selected == .pedal(.treadle),
-            toeChip: b.mode == .off ? "Off" : "CC \(b.cc)",
-            toeOff: b.mode == .off,
-            toeLit: b.mode != .off && (midi.flash.contains(b.cc) || (midi.values[b.cc] ?? 0) > 0),
+            toeChip: b.type.chip(b.cc),
+            toeOff: b.type == .off,
+            toeLit: isLit(b),
             toeSelected: selected == .button(8),
             onPedal: { selected = .pedal(.treadle) },
             onToe: { selected = .button(8) })
     }
 
+    // Lit like the hardware LED in "for MIDI out": on while the control's last
+    // value is above its off value, and for a moment after any message from it.
+    private func isLit(_ b: ButtonMap) -> Bool {
+        guard b.type != .off else { return false }
+        let key = b.type.key(b.cc)
+        if midi.flash.contains(key) { return true }
+        guard b.type.hasValue, b.mode != .trigger, let v = midi.values[key] else { return false }
+        return v > (b.mode == .inc ? b.min : min(b.rest, b.value))
+    }
+
     private func level(_ p: Pedal) -> Double {
         let m = config.pedals[p]!
-        return m.enabled ? Double(midi.values[m.cc] ?? 0) / 127 : 0
+        guard m.enabled, let v = midi.values[m.type.key(m.cc)] else { return 0 }
+        let lo = Double(m.outMin), hi = Double(m.outMax ?? m.type.maxValue)
+        return hi == lo ? 0 : min(max((Double(v) - lo) / (hi - lo), 0), 1)
     }
 }
 
-/// Recessed cell that holds one control. Highlights on hover and selection.
 struct Well<Content: View>: View {
     let selected: Bool
     @ViewBuilder var content: Content
@@ -569,14 +776,14 @@ struct FootSwitch: View {
     let pressed: Bool
     var body: some View {
         ZStack {
-            Circle()   // bezel
+            Circle()
                 .fill(LinearGradient(colors: [Color(white: 0.06), Color(white: 0.34)], startPoint: .top, endPoint: .bottom))
                 .frame(width: 40, height: 40)
-            Circle()   // chrome rim
+            Circle()
                 .fill(LinearGradient(colors: [Color(white: 0.98), Color(white: 0.4)],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
                 .frame(width: 31, height: 31)
-            Circle()   // cap
+            Circle()
                 .fill(RadialGradient(colors: [Color(white: 0.86), Color(white: 0.58)],
                                      center: UnitPoint(x: 0.4, y: 0.35), startRadius: 0, endRadius: 14))
                 .frame(width: 23, height: 23)
@@ -587,7 +794,6 @@ struct FootSwitch: View {
     }
 }
 
-/// The label strip under each control showing its assignment.
 struct Chip: View {
     let text: String
     let selected: Bool
