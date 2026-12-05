@@ -19,6 +19,7 @@ jobs:
           make test
           make driver
           make midihelper
+          make -C mapper app
 
       - name: Assemble release bundle
         run: |
@@ -26,6 +27,7 @@ jobs:
           mkdir -p "$STAGE"
           cp -R build/RigKontrol3.driver "$STAGE/"
           cp build/rk3midihelper "$STAGE/"
+          cp -R "mapper/build/RK3 Mapper.app" "$STAGE/"
           cp launchd/com.mihai.rk3.midihelper.plist "$STAGE/"
           cp install.sh uninstall.sh README.md LICENSE "$STAGE/"
           chmod +x "$STAGE/install.sh" "$STAGE/uninstall.sh"
