@@ -16,6 +16,12 @@
 	<string>0.1</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<!-- IOUSBHost opens these user clients; coreaudiod's sandbox allows only the ones listed. -->
+	<key>AudioServerPlugIn_IOKitUserClients</key>
+	<array>
+		<string>AppleUSBHostDeviceUserClient</string>
+		<string>AppleUSBHostInterfaceUserClient</string>
+	</array>
 	<key>CFPlugInFactories</key>
 	<dict>
 		<key>8A0197C9-09B4-4CB9-A7E9-54488A30DE49</key>
