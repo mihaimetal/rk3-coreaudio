@@ -24,5 +24,8 @@ jobs:
       - name: Build diagnostic tools
         run: make all
 
+      - name: RK3 Mapper config test and build
+        run: make -C mapper test app
+
       - name: Verify driver bundle signature
         run: codesign -vv build/RigKontrol3.driver

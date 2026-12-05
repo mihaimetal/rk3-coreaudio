@@ -132,6 +132,20 @@ live. See `docs/midi.conf.example` for the full annotated syntax.
 (`rk3-reload-config` and `rk3-calibrate` are installed to `/usr/local/bin` by
 `make install-midihelper`.)
 
+### RK3 Mapper
+
+`mapper/` holds a small macOS app that edits the same file with a picture of
+the device: click a switch or pedal, set its mode and CC numbers, and the app
+writes `~/.config/rk3/midi.conf` and tells the helper to reload. It also shows
+the MIDI the helper sends, and starts the pedal calibration.
+
+```sh
+make -C mapper install     # builds "RK3 Mapper.app" and copies it to /Applications
+```
+
+It needs macOS 14 and the Swift compiler from the Xcode command line tools.
+Prebuilt releases include the app, and `install.sh` copies it to /Applications.
+
 ### Why the in-place re-sign matters
 
 A HAL plugin is loaded by a **sandboxed** `coreaudiod` helper. If you copy a new
