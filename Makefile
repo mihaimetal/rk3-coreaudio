@@ -24,7 +24,7 @@ ENGINE_SRC := usb_iokit.c caiaq_protocol.c codec_mode2.c rk3_engine.c
 .PHONY: all usbprobe handshake codectest stream epdump test clean \
         sandboxprobe install-probe uninstall-probe probe-log \
         midiprobe install-midi-probe uninstall-midi-probe midi-probe-log \
-        driver install-driver uninstall-driver driver-log rk3midi rk3led \
+        driver install-driver reload-driver uninstall-driver driver-log rk3midi rk3led \
         rk3monitor install uninstall \
         midihelper install-midihelper uninstall-midihelper midihelper-log
 
@@ -232,6 +232,18 @@ install-driver: $(DRIVER_BUNDLE)
 	@echo "Installed to $(HAL_DIR). Restarting coreaudiod..."
 	sudo killall coreaudiod || true
 	@echo "Wait ~3s, then check Audio MIDI Setup / 'make driver-log'."
+
+# Update the driver without restarting coreaudiod: replace the bundle, then kill
+# only the process that hosts it. coreaudiod starts a new host with the new
+# code, and other audio devices and the applications using them carry on. The
+# host ignores SIGTERM and keeps running the old code, so it gets SIGKILL.
+# A first install still needs install-driver, since no host process exists yet.
+reload-driver: $(DRIVER_BUNDLE)
+	sudo rm -rf $(HAL_DIR)/RigKontrol3.driver
+	sudo cp -R $(DRIVER_BUNDLE) $(HAL_DIR)/
+	sudo codesign --force --sign - $(HAL_DIR)/RigKontrol3.driver
+	sudo pkill -9 -f 'Core Audio Driver \(RigKontrol3' || true
+	@echo "Driver host restarted; coreaudiod left running."
 
 uninstall-driver:
 	sudo rm -rf $(HAL_DIR)/RigKontrol3.driver

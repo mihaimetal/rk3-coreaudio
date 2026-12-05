@@ -91,6 +91,7 @@ Useful targets (see the `Makefile` for the full list):
 | Target | What it does |
 | --- | --- |
 | `make driver` / `sudo make install-driver` | build / install the audio driver |
+| `sudo make reload-driver` | update an installed driver and restart only its host process, leaving `coreaudiod` running |
 | `make midihelper` / `sudo make install-midihelper` | build / install the CoreMIDI helper |
 | `make uninstall-driver`, `uninstall-midihelper` | remove them |
 | `make driver-log`, `midihelper-log` | tail the live os_log / helper log |
