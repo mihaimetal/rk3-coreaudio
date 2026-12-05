@@ -147,7 +147,7 @@ static void clock_update(double s, double t)
  * completions would queue a burst of playback requests and every later frame
  * would go out that much late, for good; requests beyond the nominal depth are
  * dropped instead (their audio belongs to slots the device already played as a
- * gap). A depth that stays one off nominal is trimmed back slowly.
+ * gap). A depth that stays off nominal by the wire estimate is trimmed slowly.
  */
 
 /*
@@ -170,11 +170,11 @@ static os_unfair_lock out_lock = OS_UNFAIR_LOCK_INIT;   /* out_ring, out_bytes, 
 static bool out_busy[MAX_NT];
 static int out_fifo[MAX_NT], fifo_head, fifo_n;         /* playback slots in the order sent */
 static uint64_t wire_ob, wire_host;                     /* ring bytes through the last completed request, and when */
-static int out_inflight, depth_high_run, depth_low_run, check_run;
+static int out_inflight, check_run;
 static bool primed;
 static int settle, settle_total;                        /* clean capture requests still to discard; requests seen while settling */
 static _Atomic bool settling;
-#define DEPTH_TRIM_RUN 256     /* capture completions a depth error must last before it is trimmed */
+#define DEPTH_TRIM_RUN 256     /* capture completions the queue depth is averaged over */
 
 static void zero_out(int start, int len)
 {
@@ -271,6 +271,36 @@ static void send_out(const uint16_t *lens, bool silent)
 	}
 }
 
+/* Queued playback audio in milliseconds by the wire estimate, averaged over
+ * DEPTH_TRIM_RUN capture completions, measured right after a send. It should
+ * be nt_out - 1 requests. Unlike the count of requests in flight it does not
+ * depend on the order in which completions happen to run, so the slow trim
+ * goes by it: a count that sat one off for a while used to cost a request of
+ * audio although the queue was as long as it should be. */
+static double depth_sum, depth_ms;
+static int depth_n, depth_skip, depth_trim;   /* depth_trim: +1 drop a request, -1 add a silent one */
+static void note_depth(void)
+{
+	if (depth_skip) { depth_skip--; return; }     /* a start or a trim is still working through the queue */
+	double tpf = rk3h_clock().ticks_per_frame;
+	os_unfair_lock_lock(&out_lock);
+	if (wire_host) {
+		double w = wire_ob + (double)(int64_t)(mach_absolute_time() - wire_host) / tpf * BPF;
+		depth_sum += ((double)out_bytes - w) / BPF * 1000.0 / rate;
+		depth_n++;
+	}
+	os_unfair_lock_unlock(&out_lock);
+	if (depth_n < DEPTH_TRIM_RUN) return;
+	double req_ms = np / 8.0, off = (depth_ms = depth_sum / depth_n) - (nt_out - 1) * req_ms;
+	depth_sum = 0;
+	depth_n = 0;
+	depth_trim = off > 0.75 * req_ms ? 1 : off < -0.75 * req_ms ? -1 : 0;
+	if (depth_trim) depth_skip = DEPTH_TRIM_RUN;
+	if (depth_trim)
+		LOG("playback queue is %.2f ms deep by the wire estimate, %d requests in flight, playback %lld frames ahead of capture: trimming",
+		    depth_ms, out_inflight, (long long)(out_bytes / BPF) - (long long)(in_bytes / BPF));
+}
+
 /* Answer one completed capture request (packet sizes in lens). */
 static void pace_playback(const uint16_t *lens)
 {
@@ -278,13 +308,9 @@ static void pace_playback(const uint16_t *lens)
 		primed = true;
 		for (int k = out_inflight; k < nt_out - 1; k++) send_out(lens, false);
 	}
-	bool drop = out_inflight >= nt_out + 2;                /* a burst after a stall */
-	if (!drop && out_inflight >= nt_out + 1) {             /* one too deep, and staying there */
-		if (++depth_high_run >= DEPTH_TRIM_RUN) { drop = true; depth_high_run = 0; }
-	} else {
-		depth_high_run = 0;
-	}
-	if (drop) {
+	int trim = depth_trim;
+	depth_trim = 0;
+	if (out_inflight >= nt_out + 2 || trim > 0) {          /* a burst after a stall, or too deep on average */
 		int audio = 0;
 		for (int i = 0; i < np; i++) audio += audio_bytes(lens[i] > out_pkt ? (int)out_pkt : lens[i]);
 		os_unfair_lock_lock(&out_lock);
@@ -295,14 +321,10 @@ static void pace_playback(const uint16_t *lens)
 		return;
 	}
 	send_out(lens, false);
-	if (out_inflight <= nt_out - 1) {                      /* one too shallow, and staying there */
-		if (++depth_low_run >= DEPTH_TRIM_RUN) {
-			depth_low_run = 0;
-			send_out(lens, true);
-			realigned_frames += rate * np / 8000;
-		}
-	} else {
-		depth_low_run = 0;
+	note_depth();
+	if (trim < 0) {                                        /* too shallow on average */
+		send_out(lens, true);
+		realigned_frames += rate * np / 8000;
 	}
 }
 
@@ -473,7 +495,8 @@ static bool start_streaming(void)
 	anchor_stream((double)mach_absolute_time(), 0);   /* a clock for Core Audio while the stream settles */
 
 	stat_ticks = 0; last_ts = 0;
-	primed = false; depth_high_run = depth_low_run = check_run = 0;
+	primed = false; check_run = 0;
+	depth_sum = 0; depth_n = depth_trim = 0; depth_skip = DEPTH_TRIM_RUN;
 	errors_seen = usb_errors; late_seen = late_frames; early_seen = early_frames; realigned_seen = realigned_frames;
 	caiaq_codec_reset(&codec);
 
@@ -1033,7 +1056,7 @@ void rk3h_get_stats(struct rk3h_stats *o, bool reset_minima)
 {
 	o->usb_errors = usb_errors; o->check_errors = check_errors;
 	o->late_frames = late_frames; o->early_frames = early_frames; o->restarts = restarts;
-	o->realigned_frames = realigned_frames; o->underruns = underruns;
+	o->realigned_frames = realigned_frames; o->underruns = underruns; o->depth_ms = depth_ms;
 	o->min_in_margin = min_in_margin; o->min_out_margin = min_out_margin;
 	o->lead = (int64_t)(out_bytes / BPF) - (int64_t)(in_bytes / BPF);
 	o->ticks_per_frame = rk3h_clock().ticks_per_frame;

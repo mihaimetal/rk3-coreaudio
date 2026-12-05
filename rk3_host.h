@@ -47,6 +47,7 @@ struct rk3h_stats {
 	uint32_t underruns;      /* times the device flagged misaligned playback */
 	int32_t  min_in_margin;  /* fewest captured frames beyond the end of an input read */
 	int32_t  min_out_margin; /* fewest frames between the estimated wire position and an output write */
+	double   depth_ms;       /* playback audio queued ahead of the wire, averaged */
 	int64_t  lead;           /* output frames sent minus input frames captured */
 	double   ticks_per_frame;
 	uint64_t max_delivery_ticks; /* longest wait between a capture packet and its completion running */

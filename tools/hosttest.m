@@ -117,8 +117,8 @@ int main(int argc, char **argv)
 		for (int sec = 1; sec <= (int)seconds && !rk3h_dead(); sec++) {
 			sleep(1);
 			rk3h_get_stats(&s, true);
-			printf("%3ds  rate %.2f Hz  lead %lld  margin in %d out %d  late %u early %u realigned %u  usb-err %u chk-err %u underruns %u restarts %u  peak %.4f tone %.5f\n",
-			       sec, 1e9 * tb.denom / tb.numer / s.ticks_per_frame, (long long)s.lead,
+			printf("%3ds  rate %.2f Hz  depth %.2f ms  lead %lld  margin in %d out %d  late %u early %u realigned %u  usb-err %u chk-err %u underruns %u restarts %u  peak %.4f tone %.5f\n",
+			       sec, 1e9 * tb.denom / tb.numer / s.ticks_per_frame, s.depth_ms, (long long)s.lead,
 			       s.min_in_margin, s.min_out_margin, s.late_frames - prev.late_frames,
 			       s.early_frames - prev.early_frames, s.realigned_frames - prev.realigned_frames, s.usb_errors - prev.usb_errors,
 			       s.check_errors - prev.check_errors, s.underruns - prev.underruns, s.restarts, in_peak,
