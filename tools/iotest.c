@@ -187,7 +187,7 @@ static int run_input(AudioDeviceID dev, double seconds)
  */
 #define LAT_IMP_LEN     48        /* impulse width in frames (~1ms) */
 #define LAT_IMP_AMP     0.95f      /* near full-scale for a strong loopback */
-#define LAT_THRESH      0.05f      /* input detection threshold (above noise) */
+static float LAT_THRESH = 0.05f;   /* input detection threshold (--thresh X) */
 #define LAT_PERIOD      48000.0   /* one impulse per second */
 #define LAT_TIMEOUT     0.5       /* give up on a pending impulse after this */
 #define LAT_MAX         64
@@ -201,6 +201,13 @@ static double g_lat_meas[LAT_MAX];
 static volatile int    g_lat_n = 0;
 static volatile int    g_lat_emitted = 0;          /* impulses sent on output */
 static volatile float  g_lat_inpeak = 0.0f;        /* max |input| seen (any chan) */
+
+/* Per-impulse input trace for diagnosing a loopback that is not detected:
+ * peak per input channel in the 0.2 s before and the 0.2 s after each impulse. */
+#define LAT_WIN 9600
+static float  g_lat_pre[LAT_MAX][2], g_lat_post[LAT_MAX][2];
+static float  g_lat_run[2];            /* running peak since the last window edge */
+static volatile double g_lat_win_end = -1.0;
 
 static UInt32 g_lat_bufsize = 64;   /* IO buffer frames (Reaper-like; --buf N) */
 static AudioUnit g_lat_au;          /* single full-duplex unit */
@@ -252,6 +259,23 @@ static OSStatus lat_in_cb(void *ref, AudioUnitRenderActionFlags *flags,
 		float l = in[i * 2], r = in[i * 2 + 1];
 		float m = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
 		if (m > g_lat_inpeak) g_lat_inpeak = m;   /* always track level */
+		{
+			/* out and in sample times share the device timeline */
+			double t = ts->mSampleTime + i;
+			int k = g_lat_emitted - 1;
+			if (k >= 0 && k < LAT_MAX && g_lat_win_end != g_lat_out_time + LAT_WIN) {
+				g_lat_pre[k][0] = g_lat_run[0]; g_lat_pre[k][1] = g_lat_run[1];
+				g_lat_run[0] = g_lat_run[1] = 0;
+				g_lat_win_end = g_lat_out_time + LAT_WIN;
+			}
+			if (fabsf(l) > g_lat_run[0]) g_lat_run[0] = fabsf(l);
+			if (fabsf(r) > g_lat_run[1]) g_lat_run[1] = fabsf(r);
+			if (k >= 0 && k < LAT_MAX && t <= g_lat_win_end) {
+				g_lat_post[k][0] = g_lat_run[0]; g_lat_post[k][1] = g_lat_run[1];
+			} else if (k >= 0 && t > g_lat_win_end && t < g_lat_win_end + 2) {
+				g_lat_run[0] = g_lat_run[1] = 0;   /* start the next "before" span */
+			}
+		}
 		if (g_lat_state == LAT_PENDING && m > LAT_THRESH) {
 			double in_time = ts->mSampleTime + i;
 			double lat = in_time - g_lat_out_time;
@@ -341,6 +365,10 @@ static int run_latency(AudioDeviceID dev, double seconds)
 	       g_lat_emitted, g_lat_inpeak,
 	       g_lat_inpeak > 0 ? 20.0 * log10(g_lat_inpeak) : -99.0);
 	if (n == 0) {
+		printf("input peak around each impulse (0.2 s before -> 0.2 s after):\n");
+		for (int k = 1; k < g_lat_emitted && k < LAT_MAX; k++)
+			printf("  #%-2d in1 %.4f -> %.4f   in2 %.4f -> %.4f\n", k,
+			       g_lat_pre[k][0], g_lat_post[k][0], g_lat_pre[k][1], g_lat_post[k][1]);
 		printf("NO impulses detected (threshold %.3f).\n", (double)LAT_THRESH);
 		if (g_lat_inpeak < LAT_THRESH)
 			printf("  -> input peak is below threshold: signal too weak or "
@@ -360,6 +388,19 @@ static int run_latency(AudioDeviceID dev, double seconds)
 	printf("  median %8.1f spls  %6.2f ms\n", med,             med             / RATE * 1000);
 	printf("  mean   %8.1f spls  %6.2f ms\n", sum / n,         sum / n         / RATE * 1000);
 	printf("  max    %8.1f spls  %6.2f ms\n", g_lat_meas[n-1], g_lat_meas[n-1] / RATE * 1000);
+
+	/* The figures above compare HAL sample times, which already account for the
+	 * IO buffer and both safety offsets. An app monitoring input to output adds
+	 * those on top, so print the path a player hears. */
+	UInt32 saf[2] = { 0, 0 }, ssz = sizeof(UInt32);
+	AudioObjectPropertyAddress sa = { kAudioDevicePropertySafetyOffset,
+			kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain };
+	AudioObjectGetPropertyData(dev, &sa, 0, NULL, &ssz, &saf[0]);
+	sa.mScope = kAudioObjectPropertyScopeOutput;
+	AudioObjectGetPropertyData(dev, &sa, 0, NULL, &ssz, &saf[1]);
+	double full = actual + saf[0] + saf[1] + med;
+	printf("monitoring path = buffer %u + safety in %u + safety out %u + median %.0f"
+	       " = %.0f spls  %.2f ms\n", actual, saf[0], saf[1], med, full, full / RATE * 1000);
 	return 0;
 }
 
@@ -372,6 +413,8 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "--latency") == 0) do_latency = 1;
 		else if (strcmp(argv[i], "--buf") == 0 && i + 1 < argc)
 			g_lat_bufsize = (UInt32)atoi(argv[++i]);
+		else if (strcmp(argv[i], "--thresh") == 0 && i + 1 < argc)
+			LAT_THRESH = (float)atof(argv[++i]);
 		else seconds = atof(argv[i]);
 	}
 

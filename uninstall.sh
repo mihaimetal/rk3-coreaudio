@@ -11,6 +11,8 @@ launchctl bootout "gui/$uid" "$AGENT_DST" 2>/dev/null || true
 rm -f "$AGENT_DST"
 sudo rm -f /usr/local/bin/rk3midihelper
 
+rm -rf "/Applications/RK3 Mapper.app"
+
 echo "==> Removing driver (sudo)"
 sudo rm -rf "$HAL_DIR/RigKontrol3.driver"
 

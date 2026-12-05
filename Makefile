@@ -21,7 +21,7 @@ MIDI_PROBE_BUNDLE := $(BUILD)/RK3MidiProbe.driver
 DRIVER_BUNDLE := $(BUILD)/RigKontrol3.driver
 ENGINE_SRC := usb_iokit.c caiaq_protocol.c codec_mode2.c rk3_engine.c
 
-.PHONY: all usbprobe handshake codectest stream epdump test clean \
+.PHONY: hosttest hoststream all usbprobe handshake codectest stream epdump test clean \
         sandboxprobe install-probe uninstall-probe probe-log \
         midiprobe install-midi-probe uninstall-midi-probe midi-probe-log \
         driver install-driver uninstall-driver driver-log rk3midi rk3led \
@@ -41,8 +41,12 @@ $(BUILD)/stream: tools/stream.c $(STREAM_SRC) usb_iokit.h caiaq_protocol.h codec
 	@echo "Built $@ — run ./build/stream <seconds> [--play] with the RK3 plugged in."
 
 # Codec unit test — no hardware required.
-test: $(BUILD)/codectest
+test: $(BUILD)/codectest $(BUILD)/miditest
 	./$(BUILD)/codectest
+	./$(BUILD)/miditest
+
+$(BUILD)/miditest: tools/miditest.c rk3_midi.c rk3_midi.h | $(BUILD)
+	$(CC) $(CFLAGS) tools/miditest.c rk3_midi.c $(FRAMEWORKS) -framework CoreMIDI -o $@
 
 $(BUILD)/codectest: tools/codectest.c codec_mode2.c codec_mode2.h | $(BUILD)
 	$(CC) $(CFLAGS) tools/codectest.c codec_mode2.c -o $@
@@ -128,6 +132,20 @@ uninstall-midihelper:
 midihelper-log:
 	@tail -n 50 /tmp/rk3midihelper.log 2>/dev/null || echo "(no log yet)"
 
+# IOUSBHost transport experiment (small isoc requests on a dispatch queue).
+# Needs the device free: sudo make uninstall-driver first.
+hoststream: $(BUILD)/hoststream
+$(BUILD)/hoststream: tools/hoststream.m codec_mode2.c codec_mode2.h | $(BUILD)
+	$(CC) $(CFLAGS) tools/hoststream.m codec_mode2.c -framework Foundation \
+		-framework IOKit -framework IOUSBHost -o $@
+
+# The IOUSBHost engine (rk3_host.m) driven like the Core Audio plug-in drives it.
+# Needs the device free: sudo make uninstall-driver first.
+hosttest: $(BUILD)/hosttest
+$(BUILD)/hosttest: tools/hosttest.m rk3_host.m rk3_host.h codec_mode2.c codec_mode2.h rk3_midi.h | $(BUILD)
+	$(CC) $(CFLAGS) tools/hosttest.m rk3_host.m codec_mode2.c -framework Foundation \
+		-framework IOKit -framework IOUSBHost -o $@
+
 # Config-descriptor / isoc endpoint sync-type dump (no audio).
 $(BUILD)/epdump: tools/epdump.c usb_iokit.c usb_iokit.h | $(BUILD)
 	$(CC) $(CFLAGS) tools/epdump.c usb_iokit.c $(FRAMEWORKS) -o $@
@@ -210,13 +228,14 @@ midi-probe-log:
 #   make uninstall-driver remove it + restart coreaudiod
 driver: $(DRIVER_BUNDLE)
 
-$(DRIVER_BUNDLE): plugin/rk3_device.c plugin/rk3_device.plist $(ENGINE_SRC) \
-		rk3_engine.h usb_iokit.h caiaq_protocol.h codec_mode2.h | $(BUILD)
+$(DRIVER_BUNDLE): plugin/rk3_device.c plugin/rk3_device.plist rk3_host.m rk3_host.h \
+		codec_mode2.c codec_mode2.h rk3_midi.h | $(BUILD)
 	rm -rf $(DRIVER_BUNDLE)
 	mkdir -p $(DRIVER_BUNDLE)/Contents/MacOS
 	cp plugin/rk3_device.plist $(DRIVER_BUNDLE)/Contents/Info.plist
-	$(CC) $(CFLAGS) -bundle plugin/rk3_device.c $(ENGINE_SRC) \
-		-framework CoreFoundation -framework CoreAudio -framework IOKit \
+	$(CC) $(CFLAGS) -bundle plugin/rk3_device.c rk3_host.m codec_mode2.c \
+		-framework CoreFoundation -framework CoreAudio -framework Foundation \
+		-framework IOKit -framework IOUSBHost \
 		-o $(DRIVER_BUNDLE)/Contents/MacOS/RigKontrol3
 	codesign --force --sign - $(DRIVER_BUNDLE) 2>/dev/null || true
 	@echo "Built $(DRIVER_BUNDLE)"

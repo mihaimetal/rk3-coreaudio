@@ -17,13 +17,22 @@ What you get:
 - **2-in / 2-out USB audio** at 44.1 / 48 / 96 / 192 kHz, switchable live in
   Audio MIDI Setup. Appears as a standard CoreAudio device usable by Reaper,
   the system, or any audio app.
-- **Round-trip latency** — ~12–15 ms loopback at 48 kHz / 64-frame buffer. This
-  is **not yet low and needs improvement** (see `docs/HANDOFF_LATENCY2.md`).
+- **Latency.** The driver adds 8 ms to the IO buffer at any rate: 6.5 ms on
+  the input side and 1.5 ms on the output side. With a 64-frame buffer at 48 kHz
+  that is about 9.3 ms from input to output, plus the device's converters. This
+  is the budget in `plugin/rk3_device.c`, not a loopback measurement.
+- **MIDI jacks.** The DIN connectors are published as the CoreMIDI source
+  **"RigKontrol 3 MIDI In"** and the destination **"RigKontrol 3 MIDI Out"**.
+  Not yet tested with a MIDI device attached.
 - **MIDI foot controls** — the 9 foot buttons and the pedals are published as a
   CoreMIDI source named **"RigKontrol 3"** (buttons → CC20–28; built-in treadle →
   CC11; the two rear expression-pedal jacks → CC12 / CC13). Always on; works with
   or without audio streaming. The display shows `Con`. The mapping is
-  **configurable** without a UI — see *MIDI mapping config* below.
+  **configurable**: message type, channel, values and mode per control. See
+  *MIDI mapping config* below.
+- **Switch LEDs and feedback.** Each switch's LED shows its state. Send a
+  control's own message back to the **"RigKontrol 3"** destination and the pedal
+  follows it, so the LEDs stay right when an effect is switched on screen.
 - **Tempo flash** — the helper also exposes a CoreMIDI *destination* named
   **"RigKontrol 3"**. Send it MIDI Beat Clock from your DAW and the display's
   decimal point blinks on the beat (`Con` → `Con.`), aligned to the transport's
@@ -132,6 +141,20 @@ live. See `docs/midi.conf.example` for the full annotated syntax.
 (`rk3-reload-config` and `rk3-calibrate` are installed to `/usr/local/bin` by
 `make install-midihelper`.)
 
+### RK3 Mapper
+
+`mapper/` holds a small macOS app that edits the same file with a picture of
+the device: click a switch or pedal, set its mode and CC numbers, and the app
+writes `~/.config/rk3/midi.conf` and tells the helper to reload. It also shows
+the MIDI the helper sends, and starts the pedal calibration.
+
+```sh
+make -C mapper install     # builds "RK3 Mapper.app" and copies it to /Applications
+```
+
+It needs macOS 14 and the Swift compiler from the Xcode command line tools.
+Prebuilt releases include the app, and `install.sh` copies it to /Applications.
+
 ### Why the in-place re-sign matters
 
 A HAL plugin is loaded by a **sandboxed** `coreaudiod` helper. If you copy a new
@@ -155,8 +178,12 @@ that ordering if you script your own install.
 
 - `usb_iokit.c`, `caiaq_protocol.c`, `codec_mode2.c` — USB transport (IOUSBLib),
   the caiaq vendor protocol, and the mode-2 sample codec.
-- `rk3_engine.c` — the isochronous audio engine (capture + free-running output
-  rings, the OUT 4-byte phase seed, the fill servo) plus the MIDI/LED relay.
+- `rk3_host.m`: the audio engine on the IOUSBHost framework: 1 ms
+  isochronous requests, rings indexed by sample time, a clock locked to the
+  capture stream, playback paced by capture, plus the MIDI and LED relay.
+  `tools/hosttest.m` runs it without coreaudiod.
+- `rk3_engine.c`: the earlier IOUSBLib engine, still used by the standalone
+  tools.
 - `plugin/rk3_device.c` — the AudioServerPlugin (device, streams, volume/mute,
   multi-rate, clock).
 - `rk3_midi.c` + `tools/rk3midihelper.c` — decode foot controls → CC and publish

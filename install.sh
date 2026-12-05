@@ -45,6 +45,13 @@ if [ -f "$HELPER_BIN" ]; then
 		     "launchctl bootstrap gui/$uid $AGENT_DST"
 fi
 
+if [ -d "RK3 Mapper.app" ]; then
+	echo "==> Installing RK3 Mapper to /Applications"
+	xattr -dr com.apple.quarantine "RK3 Mapper.app" 2>/dev/null || true
+	rm -rf "/Applications/RK3 Mapper.app"
+	cp -R "RK3 Mapper.app" /Applications/
+fi
+
 echo "==> Restarting coreaudiod"
 sudo killall coreaudiod 2>/dev/null || true
 

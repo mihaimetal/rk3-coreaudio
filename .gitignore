@@ -6,3 +6,4 @@ build/
 
 # macOS
 .DS_Store
+mapper/build/
