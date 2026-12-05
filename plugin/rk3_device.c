@@ -2,7 +2,7 @@
  * rk3_device.c — RigKontrol 3 AudioServerPlugin (CoreAudio HAL driver).
  *
  * Publishes one 2-in/2-out 48 kHz Float32 device backed by the IOUSBLib isoc
- * engine (rk3_engine.{h,c}), which owns the USB device directly inside
+ * engine (rk3_host.{h,m}), which owns the USB device directly inside
  * coreaudiod (sandbox de-risk passed 2026-06-21: euid-202 daemon can open the
  * RK3). The HAL object model (plugin -> device -> input/output streams) follows
  * Apple's NullAudio sample; IO bridges Float32 <-> the engine's S24_3BE rings.
@@ -14,11 +14,13 @@
  * Install: /Library/Audio/Plug-Ins/HAL/RigKontrol3.driver ; sudo killall coreaudiod.
  */
 
-#include "../rk3_engine.h"
+#include "../rk3_host.h"
 
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <os/lock.h>
 #include <os/log.h>
 #include <math.h>
 #include <string.h>
@@ -52,38 +54,46 @@ enum {
 /*
  * Sample rates published to CoreAudio. The caiaq protocol also supports 88200, but
  * we expose the four the user wants. The engine sets the matching AUDIO_PARAMS and
- * scales its fill constants by rate (rk3_engine_set_rate); the rate-change handshake
+ * recomputes its packet size (rk3h_set_rate); the rate-change handshake
  * (SetPropertyData NominalSampleRate -> RequestDeviceConfigurationChange ->
  * Drv_PerformDeviceConfigChange) reopens audio at the new rate, even mid-session.
  */
 static const Float64 kSupportedRates[] = { 44100.0, 48000.0, 96000.0, 192000.0 };
 #define kNumSupportedRates ((UInt32)(sizeof(kSupportedRates)/sizeof(kSupportedRates[0])))
-#define kRingFrames          8192      /* zero-timestamp period (frames) */
-#define kSafetyOffsetFrames  256  /* tried 128: round-trip got WORSE (59.8→62.3ms, phase shifted later) — does not shrink physical path, only scheduling phase. Keep 256. */
+#define kRingFrames          RK3H_RING  /* zero-timestamp period (frames) */
 
 /*
- * Fill-servo constants (see Drv_GetZeroTimeStamp). The OUT ring is a pure
- * integrator: d(fill)/dt = perceived_rate - device_rate. We set
- *   perceived_rate = device_rate - GAIN*(fill - setpoint)
- * by trimming the zero-timestamp slope, giving first-order convergence of the
- * standing fill to RK3_OUT_FILL_SETPOINT with time constant ~1/GAIN seconds.
- * GetZeroTimeStamp is the servo's sample point (called once per kRingFrames, so
- * ~6 Hz here): GAIN*period << 2 keeps the discrete loop well damped. The trim is
- * clamped so the perceived rate never deviates more than ±1% from nominal (a
- * balloon then drains at up to 1%*Fs ≈ 480 frames/s; inaudible — no resampling).
+ * Latency budget. The rings are indexed by sample time, so the two safety
+ * offsets and the IO buffer are the whole monitoring path.
+ *
+ *   kOutRequests   1 ms playback requests kept in flight: how long the engine's
+ *                  USB queue can stall before the device runs out of audio. It
+ *                  adds no latency, because the engine rewrites queued requests
+ *                  when Core Audio writes.
+ *   kSafetyOutMs   Core Audio writes this far ahead of the clock. It covers the
+ *                  IO thread only: at 0 the write still landed 0.7 ms before
+ *                  the wire in a test harness.
+ *   kSafetyInMs    Core Audio reads this far behind the clock. Capture lags
+ *                  the clock by about 1.2 ms (one request and the device's
+ *                  packet bursts); the rest allows for a completion handler
+ *                  running 5 ms late, the worst measured on the engine's queue.
+ *
+ * Lower them only with the engine's "audio glitch" log line in view: late
+ * output frames mean kSafetyOutMs is too small, early input frames mean
+ * kSafetyInMs is too small, dropped or held frames mean kOutRequests is.
  */
-#define kFillServoGain     0.75   /* 1/sec: fill-error -> rate-trim convergence rate */
-#define kFillServoTrimMax  0.01   /* clamp |perceived-rate trim| to 1% (inaudible; no resample) */
+#define kOutRequests   16
+#define kSafetyOutMs   1.5
+#define kSafetyInMs    6.5
 /*
- * The raw OUT-ring fill is a sawtooth (consumer pops a whole isoc transfer per
- * out_done while CoreAudio dribbles it back in), so a single sample is noisy and
- * phase-dependent. The servo controls an EMA of it instead. alpha at the ~6 Hz
- * zero-timestamp rate gives a ~1 s smoothing time constant — long enough to reject
- * the sawtooth, short enough to track the startup transient and balloons.
- * gain 2.0 + alpha 0.15 overshot the startup drain and crushed the troughs to ~10
- * (→ 19 underruns); 0.75 + 0.10 is gentler and calmer.
+ * Device latency per direction, in frames: the figures NI's own macOS driver
+ * (NIUSBAudioDriver 2.8.0) reported to Core Audio, with
+ * n = rate / 8000 + 11: input 4n, output 8n. That is 68 and 136 frames at
+ * 48 kHz. The formula is shared by all of NI's caiaq devices, so treat it as
+ * NI's estimate; a loopback measurement (tools/iotest --latency) would replace it.
  */
-#define kFillServoAlpha    0.10
+#define DEVICE_LATENCY_FRAMES(rate, input) \
+	((UInt32)(((int)(rate) / 8000 + 11) * ((input) ? 4 : 8)))
 
 /* ---- driver state ---------------------------------------------------- */
 
@@ -94,7 +104,6 @@ static UInt32 gRefCount = 0;
 static AudioServerPlugInHostRef gHost = NULL;
 
 static pthread_mutex_t gStateMutex = PTHREAD_MUTEX_INITIALIZER;
-static struct rk3_engine gEngine;       /* zero-initialized */
 static UInt32 gIOCount = 0;             /* StartIO/StopIO refcount */
 
 /*
@@ -175,7 +184,7 @@ static void mute_set(UInt32 v)
  * works with no audio. A supervisor thread (spawned in Initialize) opens the
  * engine, retries while the device is absent/claimed, and recycles it if the
  * device is unplugged. StartIO/StopIO then merely layer the isoc audio chains on
- * top via rk3_engine_audio_start/stop. All gEngine/gEngineOpen/gIOCount access is
+ * top via rk3h_audio_start/stop. All engine, gEngineOpen and gIOCount access is
  * under gStateMutex; the supervisor and StartIO both open only under that lock, so
  * the device is never opened twice. */
 static int       gEngineOpen = 0;       /* engine currently holds USB (under mutex) */
@@ -183,20 +192,14 @@ static pthread_t gSupervisor;
 static int       gSupervisorUp = 0;     /* supervisor thread spawned (under mutex) */
 
 /*
- * Zero-timestamp clock + fill servo. The timeline is a line through the anchor
- * point (gAnchorHostTime, gAnchorSampleTime) with slope gTicksPerFrame. The servo
- * adjusts the slope (gServoTrim) to hold the engine's OUT-ring fill at the
- * setpoint; each adjustment re-pivots the anchor around "now" so the
- * sampleTime<->hostTime mapping stays continuous (no timestamp jump). All written
- * and read only on the CoreAudio IO thread (Drv_GetZeroTimeStamp), so no locking.
+ * Zero timestamps come from the engine's clock, which follows the device. Each
+ * one is computed once and then only moves forward by whole periods; recomputing
+ * it on every call from the moving clock model looks like jitter to the HAL.
+ * gZeroSample < 0 means "not anchored yet" (set at the first StartIO).
  */
-static Float64 gNominalTicksPerFrame = 0.0; /* host ticks/frame at the nominal rate */
-static Float64 gTicksPerFrame        = 0.0; /* current servo-trimmed ticks/frame */
-static Float64 gServoTrim            = 0.0; /* fractional perceived-rate trim, clamped */
-static Float64 gFillAvg              = -1.0; /* EMA of OUT-ring fill (frames); <0 = uninit */
-static UInt64  gAnchorHostTime       = 0;   /* host time of gAnchorSampleTime */
-static Float64 gAnchorSampleTime     = 0.0; /* sample time at the anchor */
-static UInt64  gNumberTimeStamps     = 0;   /* last reported period index (monotonic) */
+static os_unfair_lock gZeroLock = OS_UNFAIR_LOCK_INIT;
+static Float64 gZeroSample = -1.0;
+static UInt64  gZeroHost   = 0;
 
 static const AudioStreamBasicDescription kFormat = {
 	.mSampleRate       = kDefaultSampleRate,
@@ -222,12 +225,12 @@ static AudioStreamBasicDescription format_at_rate(Float64 rate)
  * ===================================================================== */
 
 /* Open the engine. MUST be called with gStateMutex held and gEngineOpen == 0.
- * rk3_engine_open is fast when the device is absent (find_device misses), so
+ * rk3h_open is fast when the device is absent, so
  * holding the lock across it is cheap. Returns 1 on success. */
 static int engine_open_locked(void)
 {
-	memset(&gEngine, 0, sizeof(gEngine));
-	if (rk3_engine_open(&gEngine, (int)gSampleRate) != 0)
+	rk3h_tune(8, 16, kOutRequests);        /* 1 ms requests; capture depth costs no latency */
+	if (!rk3h_open((int)gSampleRate))
 		return 0;
 	gEngineOpen = 1;
 	DLOG("engine open: USB claimed (MIDI relay live; audio idle)");
@@ -236,22 +239,25 @@ static int engine_open_locked(void)
 
 /*
  * Acquire the RK3 as soon as the plugin loads and keep it: retry while it is
- * absent/claimed, and recycle the engine if it is unplugged (usb_dead) while
- * audio is idle. Removal during active audio is left to coreaudiod's StopIO
- * (recycled on the next tick once gIOCount returns to 0) so we never tear down
- * the engine under a live IO cycle.
+ * absent or claimed, and recycle the engine when it is unplugged. If it comes
+ * back while an application still has IO running, audio resumes without the
+ * application having to stop and start.
  */
 static void *engine_supervisor(void *arg)
 {
 	(void)arg;
 	for (;;) {
 		pthread_mutex_lock(&gStateMutex);
-		if (!gEngineOpen) {
-			engine_open_locked();          /* quietly retry if it fails */
-		} else if (gIOCount == 0 && rk3_engine_usb_dead(&gEngine)) {
+		if (gEngineOpen && rk3h_dead()) {
 			DLOG("supervisor: device gone — closing engine; reopen on attach");
-			rk3_engine_close(&gEngine);
+			rk3h_close();                  /* safe under live IO: reads and writes find no stream */
 			gEngineOpen = 0;
+		}
+		if (!gEngineOpen && engine_open_locked() && gIOCount > 0) {
+			/* It came back while an application is still running IO: resume. The
+			 * engine keeps its clock, so sample time continues. */
+			DLOG("supervisor: device back during IO; audio %{public}s",
+			     rk3h_audio_start() ? "resumed" : "did not start");
 		}
 		pthread_mutex_unlock(&gStateMutex);
 		usleep(2 * 1000 * 1000);               /* 2 s poll */
@@ -285,26 +291,12 @@ static HRESULT Drv_QueryInterface(void *inDriver, REFIID inUUID, LPVOID *outIf)
 static ULONG Drv_AddRef(void *d)  { (void)d; return ++gRefCount; }
 static ULONG Drv_Release(void *d) { (void)d; return gRefCount ? --gRefCount : 0; }
 
-/* Recompute the zero-timestamp clock slope for a sample rate (host ticks/frame).
- * Called at Initialize and whenever the nominal rate changes. */
-static void recompute_clock_for_rate(Float64 rate)
-{
-	mach_timebase_info_data_t tb;
-	mach_timebase_info(&tb);
-	/* host ticks per second = 1e9 * denom/numer ; per frame = /rate */
-	double ticksPerSec = 1.0e9 * (double)tb.denom / (double)tb.numer;
-	gNominalTicksPerFrame = ticksPerSec / rate;
-	gTicksPerFrame = gNominalTicksPerFrame;
-}
-
 static OSStatus Drv_Initialize(AudioServerPlugInDriverRef inDriver,
 			       AudioServerPlugInHostRef inHost)
 {
 	(void)inDriver;
 	gHost = inHost;
-	recompute_clock_for_rate(gSampleRate);
-	DLOG("Initialize: rate=%.0f nominalTicksPerFrame=%.3f",
-	     gSampleRate, gNominalTicksPerFrame);
+	DLOG("Initialize: rate=%.0f", gSampleRate);
 
 	/* Spawn the USB supervisor so the engine claims the RK3 (and the MIDI relay
 	 * goes live) without waiting for an audio client. */
@@ -352,11 +344,10 @@ static OSStatus Drv_PerformDeviceConfigChange(AudioServerPlugInDriverRef d,
 	}
 	pthread_mutex_lock(&gStateMutex);
 	gSampleRate = newRate;
-	recompute_clock_for_rate(gSampleRate);
 	if (gEngineOpen) {
 		/* Audio is stopped here (HAL stops IO before a config change), so the new
 		 * rate is applied to the idle engine; it re-sends AUDIO_PARAMS at StartIO. */
-		if (rk3_engine_set_rate(&gEngine, (int)gSampleRate) != 0)
+		if (!rk3h_set_rate((int)gSampleRate))
 			DLOG("PerformConfigChange: engine set_rate(%.0f) failed", gSampleRate);
 	}
 	pthread_mutex_unlock(&gStateMutex);
@@ -675,38 +666,18 @@ static OSStatus Drv_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
 	case kAudioDevicePropertyDeviceCanBeDefaultDevice:
 	case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
 		*outSize = sizeof(UInt32); *(UInt32 *)out = 1; return 0;
-	case kAudioDevicePropertyLatency: {
-		/*
-		 * Honest presentation latency the host (Reaper PDC + display) can
-		 * see. CoreAudio adds buffer + SafetyOffset on top. Reported once,
-		 * on the device object (scope-aware); streams return 0 so the host
-		 * does not double-count. One isoc transfer = FRAMES_PER_XFER
-		 * microframes of audio (8 microframes = 1 ms => * rate/8000); OUT
-		 * and IN now use different transfer sizes (RK3_OUT_FRAMES_PER_XFER
-		 * vs RK3_FRAMES_PER_XFER), so account for them separately.
-		 */
-		UInt32 frames = 0;
-		if (o == kObjID_Device) {
-			if (a->mScope == kAudioObjectPropertyScopeOutput) {
-				UInt32 outXfer = (UInt32)(RK3_OUT_FRAMES_PER_XFER
-						* (gSampleRate / 8000.0));
-				/* servo-held standing OUT-ring fill (steady state =
-				 * setpoint, NOT the initial-only cushion) + the
-				 * N_OUT_XFERS-deep isoc pipeline (each refilled buffer
-				 * is rescheduled N_OUT_XFERS * stride ahead before it is
-				 * heard). The setpoint is rate-scaled by the engine. */
-				frames = rk3_engine_out_fill_setpoint(&gEngine)
-				       + RK3_N_OUT_XFERS * outXfer;
-			} else {
-				/* one capture transfer before samples surface */
-				frames = (UInt32)(RK3_FRAMES_PER_XFER
-						* (gSampleRate / 8000.0));
-			}
-		}
-		*outSize = sizeof(UInt32); *(UInt32 *)out = frames; return 0;
+	case kAudioDevicePropertyLatency:
+		/* Reported on the device only; streams return 0 so hosts do not count it twice. */
+		*outSize = sizeof(UInt32);
+		*(UInt32 *)out = (o == kObjID_Device)
+			? DEVICE_LATENCY_FRAMES(gSampleRate, a->mScope == kAudioObjectPropertyScopeInput) : 0;
+		return 0;
+	case kAudioDevicePropertySafetyOffset: {
+		Float64 ms = (a->mScope == kAudioObjectPropertyScopeInput) ? kSafetyInMs : kSafetyOutMs;
+		*outSize = sizeof(UInt32);
+		*(UInt32 *)out = (UInt32)(ms * gSampleRate / 1000.0 + 0.5);
+		return 0;
 	}
-	case kAudioDevicePropertySafetyOffset:
-		*outSize = sizeof(UInt32); *(UInt32 *)out = kSafetyOffsetFrames; return 0;
 	case kAudioDevicePropertyZeroTimeStampPeriod:
 		*outSize = sizeof(UInt32); *(UInt32 *)out = kRingFrames; return 0;
 	case kAudioDevicePropertyIsHidden:
@@ -908,16 +879,13 @@ static OSStatus Drv_StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt3
 		if (!gEngineOpen) {
 			DLOG("StartIO: engine not open (device absent/claimed?)");
 			rc = kAudioHardwareNotRunningError;
-		} else if (rk3_engine_audio_start(&gEngine) != 0) {
+		} else if (!rk3h_audio_start()) {
 			DLOG("StartIO: audio_start FAILED");
 			rc = kAudioHardwareNotRunningError;
 		} else {
-			gAnchorHostTime = mach_absolute_time();
-			gAnchorSampleTime = 0.0;
-			gTicksPerFrame = gNominalTicksPerFrame;
-			gServoTrim = 0.0;
-			gFillAvg = -1.0;
-			gNumberTimeStamps = 0;
+			os_unfair_lock_lock(&gZeroLock);
+			gZeroSample = -1.0;            /* anchor to the engine clock on the next call */
+			os_unfair_lock_unlock(&gZeroLock);
 			gIOCount = 1;
 			DLOG("StartIO: audio running");
 		}
@@ -933,8 +901,9 @@ static OSStatus Drv_StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32
 	(void)d;(void)o;(void)c;
 	pthread_mutex_lock(&gStateMutex);
 	if (gIOCount > 0 && --gIOCount == 0) {
-		/* Stop only the audio chains; the engine keeps USB + the MIDI relay up. */
-		rk3_engine_audio_stop(&gEngine);
+		/* Stop only audio; the engine keeps USB + the MIDI relay up, and keeps
+		 * streaming silence for a few seconds in case IO starts again. */
+		rk3h_audio_stop();
 		DLOG("StopIO: audio stopped (engine + MIDI stay up)");
 	}
 	pthread_mutex_unlock(&gStateMutex);
@@ -945,83 +914,25 @@ static OSStatus Drv_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID
 		UInt32 c, Float64 *outSampleTime, UInt64 *outHostTime, UInt64 *outSeed)
 {
 	(void)d;(void)o;(void)c;
-	UInt64 now = mach_absolute_time();
-
-	/*
-	 * Canonical stepwise zero-timestamp: the anchor (gAnchorHostTime,
-	 * gAnchorSampleTime) IS the last reported timestamp and is held CONSTANT for
-	 * the whole period; it only steps forward when `now` crosses into a new
-	 * period. Returning a constant pair within a period and a strictly increasing
-	 * pair across periods is what CoreAudio requires — an earlier version
-	 * re-pivoted on every call, which made the reported hostTime non-monotonic
-	 * whenever the servo changed the rate and spun the IO thread to 100% CPU.
-	 *
-	 * The rate (gTicksPerFrame) is only changed AT a period boundary, pivoting
-	 * around the freshly reported timestamp, so a rate change rotates only the
-	 * FUTURE slope and never moves an already-reported timestamp. This keeps the
-	 * servo correct AND the timeline monotonic.
-	 */
-	Float64 sampleNow = gAnchorSampleTime +
-		(Float64)(now - gAnchorHostTime) / gTicksPerFrame;
-	UInt64 period = (UInt64)(sampleNow / (Float64)kRingFrames);
-
-	if (period > gNumberTimeStamps) {
-		/* Crossed into a new period: advance the anchor to that boundary on the
-		 * current line (newSample >= old anchor, so the cast is non-negative and
-		 * the new host time is strictly later — monotonic). */
-		Float64 newSample = (Float64)(period * kRingFrames);
-		UInt64  newHost   = gAnchorHostTime +
-			(UInt64)((newSample - gAnchorSampleTime) * gTicksPerFrame);
-		gAnchorSampleTime = newSample;
-		gAnchorHostTime   = newHost;
-		gNumberTimeStamps = period;
-
-		/*
-		 * Fill servo (runs once per period, ~6 Hz): trim the perceived device
-		 * rate so the OUT-ring standing fill converges to RK3_OUT_FILL_SETPOINT.
-		 * fill < 0 = playout not started yet, leave the trim unchanged. A positive
-		 * fill error (ring too full) slows the perceived rate so CoreAudio
-		 * produces a touch slower and the device drains the excess; negative
-		 * speeds it up. Click-free: nothing is resampled, the ring just settles.
-		 */
-		int fill = rk3_engine_out_fill_frames(&gEngine);
-		if (fill >= 0) {
-			/*
-			 * EMA-smooth the noisy sawtooth fill before acting on it.
-			 * SOFT-START: seed the EMA to the SETPOINT, not to the first
-			 * observed fill. The ring starts at RK3_OUT_CUSHION (well above
-			 * setpoint), so seeding to the real fill made err huge at t0 and
-			 * the servo slammed a big NEGATIVE trim, slowing CoreAudio right
-			 * as the device consumes fast at startup -> OUT drained to 0 ->
-			 * underruns (seen once we lowered the setpoint). Seeding to the
-			 * setpoint makes err start ~0; the EMA then tracks the real fill
-			 * as the cushion drains gently. Steady state is unaffected (the
-			 * EMA converges to the real fill regardless of its seed).
-			 */
-			int setpoint = rk3_engine_out_fill_setpoint(&gEngine);
-			if (gFillAvg < 0.0) gFillAvg = (Float64)setpoint;
-			else gFillAvg += kFillServoAlpha * ((Float64)fill - gFillAvg);
-
-			Float64 err = gFillAvg - (Float64)setpoint;
-			Float64 trim = -(kFillServoGain * err) / gSampleRate;
-			if (trim >  kFillServoTrimMax) trim =  kFillServoTrimMax;
-			if (trim < -kFillServoTrimMax) trim = -kFillServoTrimMax;
-			gServoTrim = trim;
-			gTicksPerFrame = gNominalTicksPerFrame / (1.0 + gServoTrim);
-
-			static unsigned servo_ctr;
-			if (++servo_ctr >= 6) {   /* ~once/sec */
-				servo_ctr = 0;
-				DLOG("servo: fill=%d avg=%.0f setpoint=%d trim=%+.4f%%",
-				     fill, gFillAvg, setpoint,
-				     gServoTrim * 100.0);
-			}
-		}
+	rk3h_clock_t k = rk3h_clock();
+	double now = (double)mach_absolute_time();
+	os_unfair_lock_lock(&gZeroLock);
+	if (gZeroSample < 0 && k.ticks_per_frame > 0) {
+		gZeroSample = floor((k.anchor_sample + (now - k.anchor_host) / k.ticks_per_frame)
+				    / kRingFrames) * kRingFrames;
+		if (gZeroSample < 0) gZeroSample = 0;
+		gZeroHost = (UInt64)(k.anchor_host + (gZeroSample - k.anchor_sample) * k.ticks_per_frame);
 	}
-
-	*outSampleTime = gAnchorSampleTime;
-	*outHostTime   = gAnchorHostTime;
+	for (double next; k.ticks_per_frame > 0 &&
+	     (next = k.anchor_host + (gZeroSample + kRingFrames - k.anchor_sample)
+				     * k.ticks_per_frame) <= now; ) {
+		gZeroSample += kRingFrames;
+		gZeroHost = (UInt64)next;
+	}
+	*outSampleTime = gZeroSample < 0 ? 0 : gZeroSample;
+	*outHostTime   = gZeroHost;
 	*outSeed       = 1;
+	os_unfair_lock_unlock(&gZeroLock);
 	return 0;
 }
 
@@ -1044,9 +955,9 @@ static OSStatus Drv_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o,
 		AudioObjectID s, UInt32 c, UInt32 op, UInt32 nf,
 		const AudioServerPlugInIOCycleInfo *i, void *mainBuf, void *secBuf)
 {
-	(void)d;(void)o;(void)s;(void)c;(void)i;(void)secBuf;
+	(void)d;(void)o;(void)s;(void)c;(void)secBuf;
 	if (op == kAudioServerPlugInIOOperationReadInput) {
-		rk3_engine_read_input(&gEngine, (float *)mainBuf, (int)nf);
+		rk3h_read_input(i->mInputTime.mSampleTime, (float *)mainBuf, (int)nf);
 	} else if (op == kAudioServerPlugInIOOperationWriteMix) {
 		/* Apply the master output mute and volume to the mix in place (WriteMix is
 		 * in-place per Drv_WillDoIOOperation) before handing it to the engine. */
@@ -1058,7 +969,7 @@ static OSStatus Drv_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o,
 			UInt32 n = nf * 2;            /* stereo interleaved */
 			for (UInt32 k = 0; k < n; k++) m[k] *= gain;
 		}
-		rk3_engine_write_output(&gEngine, (const float *)mainBuf, (int)nf);
+		rk3h_write_output(i->mOutputTime.mSampleTime, (const float *)mainBuf, (int)nf);
 	}
 	return 0;
 }

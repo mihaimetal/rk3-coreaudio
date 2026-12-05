@@ -56,6 +56,14 @@
  */
 #define RK3_CTL_UDP_PORT 17892
 
+/*
+ * Loopback UDP port the audio engine listens on for the MIDI OUT jack. A
+ * datagram is up to 61 raw MIDI bytes; the engine sends it to the device as one
+ * EP1_CMD_MIDI_WRITE. Bytes from the MIDI IN jack arrive the other way, as
+ * EP1_CMD_MIDI_READ reports on RK3_MIDI_UDP_PORT.
+ */
+#define RK3_MIDI_OUT_UDP_PORT 17893
+
 struct rk3_midi;
 
 /*

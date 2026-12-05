@@ -320,6 +320,10 @@ struct rk3_engine {
 	                            * only the isoc chains toggle with audio_running. */
 	atomic_int usb_dead;       /* set when a USB completion reports device-gone;
 	                            * the plugin supervisor watches this to recycle. */
+	atomic_int stream_fault;   /* set when an isoc chain failed RK3_MAX_BAD times
+	                            * in a row and stopped resubmitting; the owner
+	                            * restarts audio (rk3_engine_stream_fault). */
+	int in_bad, out_bad;       /* consecutive failed completions (engine thread) */
 	pthread_t thread;
 	CFRunLoopRef runloop;      /* engine thread's run loop (for stop) */
 	atomic_int thread_ready;   /* set once the thread is up (or failed) */
@@ -359,6 +363,7 @@ struct rk3_engine {
 	/* diagnostics */
 	atomic_uint cap_overruns, pb_underruns, pb_overruns;
 	int in_errs, out_errs, out_drops;
+	unsigned dbg_trouble;      /* error-counter sum at the last clk tick */
 
 	/* clock/fill telemetry: total stereo frames captured (device clock), and a
 	 * once-per-second log tick of the OUT ring fill level (drift vs jitter probe). */
@@ -469,6 +474,13 @@ int  rk3_engine_out_fill_setpoint(const struct rk3_engine *e);
  * plugin supervisor polls this to close + reopen the engine on the next attach.
  */
 int  rk3_engine_usb_dead(struct rk3_engine *e);
+
+/*
+ * 1 if the isoc chains stopped themselves after repeated failed completions
+ * since the last audio_start. The stream is silent until the owner calls
+ * rk3_engine_audio_stop() then rk3_engine_audio_start().
+ */
+int  rk3_engine_stream_fault(struct rk3_engine *e);
 
 /*
  * Convenience composites (open+audio_start / audio_stop+close) preserving the
